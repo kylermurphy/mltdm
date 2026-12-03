@@ -1,0 +1,890 @@
+# -*- coding: utf-8 -*-
+"""Driver features for den_apx: causal derivation and the HDF feature store.
+
+Derivation
+----------
+The functions in the first part of this module are verbatim ports of the
+reference implementation (REF = ``den_pcaxg``, the package the OH_sur model
+was trained with): ``den_pcaxg.drivers`` (``prepare_dst``, ``prepare_f107``,
+``daily_from_hourly``, ``_dst_features``, ``_f107_features``,
+``build_driver_table``) and ``den_pcaxg.features`` (``geo_time_features``,
+``features_at``, ``build_features``), with REF's ``config.FeatureSettings``
+defaults. They must stay numerically identical to REF (float32, 1e-5).
+
+Every driver is indexed by its **availability time**:
+
+* hourly Dst labelled at the start of hour H is available at H + 1 h;
+* daily F10.7 for day D is available at D 20:00 + 2 h = D 22:00 UT.
+
+Features for target time t at horizon tau use the latest driver row with
+availability <= t - tau, and are NaN if that row is older than 2 h.
+
+Store
+-----
+``data_dir/apx_feat.hdf`` (pandas HDF, ``format="table"``) holds
+
+``raw_dst``   hourly ``DateTime`` (start of hour), ``Dst`` (float32), ``src``
+``raw_f107``  daily ``Date``, ``F107`` (float32, OMNI2 = flux adjusted to 1 AU), ``src``
+``drivers``   ``T`` (availability time), the 24 :data:`DRIVER_COLUMNS` (float32),
+              ``prelim`` (bool), ``src_dst_last``, ``src_f107_last``
+``meta``      one row, column ``json``: build/update times, versions, settings,
+              coverage, last OMNI2 times, counts
+
+Raw sources, in priority order (each fills only the times after the last
+valid value of the sources above it):
+
+* Dst: OMNI2 (``omni2``) -> Kyoto provisional (``kyoto_prov``) -> Kyoto
+  real-time (``kyoto_rt``);
+* F10.7: OMNI2 (``omni2``) -> CelesTrak observed ``F10.7_ADJ`` (``celestrak``).
+
+OMNI2 files are streamed into memory and never written to disk. Only the
+raw driver values derived from them are stored. The ``drivers`` table is
+always recomputed from the complete raw series (it takes seconds and is
+exact, whereas the 13-day F10.7 EWMA would need a warm-up of ~220 days to
+agree to 1e-5).
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import warnings
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import requests
+
+import mltdm
+from mltdm import io as mio
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Settings and column lists
+# ─────────────────────────────────────────────────────────────────────────────
+@dataclass(frozen=True)
+class FeatureSettings:
+    """Driver-feature definitions (REF ``den_pcaxg.config.FeatureSettings`` defaults).
+
+    REF's optional extra OMNI drivers (``include_omni``) are off in the trained
+    model and are not ported.
+    """
+
+    dst_lags_h: tuple = (1, 2, 3, 6, 9, 12, 18, 24, 36, 48)
+    dst_halflives: tuple = ("3h", "12h", "24h", "48h")
+    dst_label: str = "start"            # OMNI hourly Dst is labelled at the start of its hour
+    dst_min_window: str = "24h"
+    f107_windows_d: tuple = (27, 54, 81)
+    f107_halflife: str = "13D"
+    f107_measure_hour: int = 20         # Penticton daily flux is measured around 20 UT
+    f107_latency_h: int = 2
+    max_staleness: str = "2h"           # how old a driver row may be before features become NaN
+
+
+SETTINGS = FeatureSettings()
+
+GEO_TIME_COLUMNS = ("lat", "slon", "clon", "slst", "clst", "sdoy", "cdoy")
+DRIVER_COLUMNS = (
+    "Dst", "Dst_lag1h", "Dst_lag2h", "Dst_lag3h", "Dst_lag6h", "Dst_lag9h",
+    "Dst_lag12h", "Dst_lag18h", "Dst_lag24h", "Dst_lag36h", "Dst_lag48h",
+    "Dst_ewm3h", "Dst_ewm12h", "Dst_ewm24h", "Dst_ewm48h",
+    "dDst_1h", "dDst_3h", "dDst_ewm3h", "Dst_min24h",
+    "F107", "F107_tr27d", "F107_tr54d", "F107_tr81d", "F107_ewm13D")
+FEATURE_COLUMNS = GEO_TIME_COLUMNS + DRIVER_COLUMNS
+
+#: sources of archive quality; any other ``src`` is near-real-time (prelim)
+ARCHIVE_SOURCES = ("omni2", "kyoto_prov")
+DST_SOURCES = ("omni2", "kyoto_prov", "kyoto_rt")      # priority order
+F107_SOURCES = ("omni2", "celestrak")
+
+DEFAULT_SDATE = "1995-01-01"
+KYOTO_PROV_URL = "https://wdc.kugi.kyoto-u.ac.jp/dst_provisional/"
+
+_SRC_LEN = 16           # min_itemsize of the string columns
+_META_LEN = 8192
+_COMPLEVEL = 2          # as den_fx
+
+#: load_feat does not update again if the store was updated for a time
+#: within this interval of the time now needed (avoids an update per call)
+UPDATE_MIN_INTERVAL = pd.Timedelta("10min")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Derivation: verbatim ports of REF den_pcaxg.drivers / den_pcaxg.features
+# ─────────────────────────────────────────────────────────────────────────────
+def _as_ns_index(s: pd.Series) -> pd.Series:
+    """Port of REF ``den_pcaxg.drivers._as_ns_index``."""
+    s = s.sort_index()
+    s.index = pd.DatetimeIndex(s.index).astype("datetime64[ns]")
+    return s
+
+
+def prepare_dst(dst: pd.Series, label: str = "start") -> pd.Series:
+    """Hourly Dst re-indexed to availability time.
+
+    Port of REF ``den_pcaxg.drivers.prepare_dst``.
+
+    Parameters
+    ----------
+    dst : Series
+        Hourly Dst (nT) indexed by its time label. NaNs are dropped.
+    label : {"start", "end"}
+        ``"start"``: the label is the start of the averaging hour (OMNI convention),
+        so the value is available one hour later. ``"end"``: already end-stamped.
+    """
+    if label not in {"start", "end"}:
+        raise ValueError("label must be 'start' or 'end'")
+    s = _as_ns_index(dst.dropna().astype("float32")).rename("Dst")
+    if label == "start":
+        s.index = s.index + pd.Timedelta(hours=1)
+    return s
+
+
+def prepare_f107(f107_daily: pd.Series, measure_hour: int = 20, latency_h: int = 2) -> pd.Series:
+    """Daily F10.7 re-indexed to availability time (``date + measure_hour + latency``).
+
+    Port of REF ``den_pcaxg.drivers.prepare_f107``.
+    """
+    s = f107_daily.dropna().astype("float32").rename("F107")
+    idx = pd.DatetimeIndex(s.index).normalize() + pd.Timedelta(hours=measure_hour + latency_h)
+    s.index = idx.astype("datetime64[ns]")
+    return s.sort_index()
+
+
+def daily_from_hourly(series: pd.Series) -> pd.Series:
+    """Collapse an hourly series that repeats a daily value (e.g. OMNI F10.7) to one value per day.
+
+    Port of REF ``den_pcaxg.drivers.daily_from_hourly`` (first non-NaN value of each date).
+    """
+    s = series.dropna()
+    return s.groupby(pd.DatetimeIndex(s.index).normalize()).first()
+
+
+def _dst_features(d: pd.Series, fs: FeatureSettings) -> pd.DataFrame:
+    """Dst memory features evaluated at each availability time of ``d``.
+
+    Port of REF ``den_pcaxg.drivers._dst_features``.
+    """
+    out = {"Dst": d}
+    for lag in fs.dst_lags_h:                                   # value lag hours before issue
+        out[f"Dst_lag{lag}h"] = d.shift(freq=pd.Timedelta(hours=lag)).reindex(d.index)
+    for hl in fs.dst_halflives:                                 # exponentially weighted forcing history
+        out[f"Dst_ewm{hl}"] = d.ewm(halflife=pd.Timedelta(hl), times=d.index).mean()
+    dt_h = d.index.to_series().diff().dt.total_seconds().to_numpy() / 3600.0
+    ddst = d.diff() / dt_h                                      # nT/h, robust to gaps
+    out["dDst_1h"] = ddst
+    out["dDst_3h"] = (d - d.shift(freq=pd.Timedelta(hours=3)).reindex(d.index)) / 3.0
+    out["dDst_ewm3h"] = ddst.ewm(halflife=pd.Timedelta("3h"), times=d.index).mean()
+    out[f"Dst_min{fs.dst_min_window}"] = d.rolling(fs.dst_min_window).min()   # current storm depth
+    return pd.DataFrame(out, index=d.index)
+
+
+def _f107_features(f: pd.Series, fs: FeatureSettings) -> pd.DataFrame:
+    """Solar-flux features: latest daily value, trailing means, EWMA.
+
+    Port of REF ``den_pcaxg.drivers._f107_features``.
+    """
+    out = {"F107": f}
+    for w in fs.f107_windows_d:
+        out[f"F107_tr{w}d"] = f.rolling(f"{w}D", min_periods=int(0.75 * w)).mean()
+    out[f"F107_ewm{fs.f107_halflife}"] = f.ewm(halflife=pd.Timedelta(fs.f107_halflife), times=f.index).mean()
+    return pd.DataFrame(out, index=f.index)
+
+
+def build_driver_table(dst: pd.Series, f107: pd.Series,
+                       settings: FeatureSettings | None = None) -> pd.DataFrame:
+    """Continuous, causal driver-feature table indexed by availability time.
+
+    Port of REF ``den_pcaxg.drivers.build_driver_table`` (without the optional
+    extra OMNI drivers, which the trained model does not use).
+
+    Parameters
+    ----------
+    dst : Series
+        Output of :func:`prepare_dst`.
+    f107 : Series
+        Output of :func:`prepare_f107`.
+    settings : FeatureSettings, optional
+        Feature definitions; defaults to ``FeatureSettings()``.
+
+    Returns
+    -------
+    DataFrame indexed by availability time ``T``. Row ``T`` only uses data known at ``T``.
+    """
+    fs = settings or FeatureSettings()
+    tab = pd.merge_asof(_dst_features(dst, fs).reset_index(names="T"),
+                        _f107_features(f107, fs).reset_index(names="T"),
+                        on="T", direction="backward")
+    return tab.set_index("T").astype("float32")
+
+
+def geo_time_features(df: pd.DataFrame, time_col: str = "DateTime") -> pd.DataFrame:
+    """Cyclically encoded geometry and time of the target points.
+
+    Port of REF ``den_pcaxg.features.geo_time_features``.
+
+    Parameters
+    ----------
+    df : DataFrame with columns ``time_col``, ``lat`` (deg), ``lon`` (deg, -180..180 or 0..360).
+
+    Returns
+    -------
+    DataFrame with :data:`GEO_TIME_COLUMNS`, aligned to ``df`` by position.
+    """
+    t = pd.to_datetime(df[time_col])
+    lon = df["lon"].to_numpy(dtype=float)
+    ut_h = (t.dt.hour + t.dt.minute / 60 + t.dt.second / 3600).to_numpy()
+    lst = (ut_h + lon / 15.0) % 24.0                 # local solar (mean) time, hours
+    doy = t.dt.dayofyear.to_numpy()
+    return pd.DataFrame({
+        "lat": df["lat"].to_numpy(dtype="float32"),
+        "slon": np.sin(np.radians(lon)), "clon": np.cos(np.radians(lon)),
+        "slst": np.sin(2 * np.pi * lst / 24), "clst": np.cos(2 * np.pi * lst / 24),
+        "sdoy": np.sin(2 * np.pi * doy / 365.25), "cdoy": np.cos(2 * np.pi * doy / 365.25),
+    }).astype("float32")
+
+
+def features_at(times, table: pd.DataFrame, horizon_h: float = 0, max_staleness: str = "2h") -> pd.DataFrame:
+    """Driver features for target ``times`` issued ``horizon_h`` hours earlier.
+
+    Port of REF ``den_pcaxg.features.features_at``.
+
+    Each target gets the latest driver row whose availability time is at or
+    before ``t - horizon_h``. Rows older than the staleness limit become NaN, so
+    data gaps are never silently filled with stale values. Daily F10.7 columns
+    are unaffected by this limit, because they are carried inside each hourly Dst row.
+
+    Returns a DataFrame aligned to ``times`` by position.
+    """
+    t = pd.to_datetime(pd.Series(np.asarray(times))).astype("datetime64[ns]")
+    left = pd.DataFrame({"issue": (t - pd.Timedelta(hours=horizon_h)).to_numpy(),
+                         "_pos": np.arange(len(t))}).sort_values("issue")
+    right = table.reset_index(names="T")
+    right["T"] = right["T"].astype("datetime64[ns]")
+    out = pd.merge_asof(left, right.sort_values("T"), left_on="issue", right_on="T",
+                        direction="backward", tolerance=pd.Timedelta(max_staleness))
+    return out.sort_values("_pos").drop(columns=["_pos", "T", "issue"]).reset_index(drop=True)
+
+
+def build_features(df: pd.DataFrame, table: pd.DataFrame, horizon_h: float = 0,
+                   time_col: str = "DateTime", max_staleness: str = "2h") -> pd.DataFrame:
+    """Full feature matrix: target geometry/time plus drivers known at ``t - horizon_h``.
+
+    Port of REF ``den_pcaxg.features.build_features``.
+
+    The result is aligned to ``df`` by position (index reset). Rows with missing
+    drivers contain NaN; XGBoost handles them, or drop them with ``.dropna()``.
+    """
+    return pd.concat([geo_time_features(df, time_col),
+                      features_at(df[time_col].to_numpy(), table, horizon_h, max_staleness)], axis=1)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Features for den_apx
+# ─────────────────────────────────────────────────────────────────────────────
+def _naive_utc(times) -> pd.DatetimeIndex:
+    t = pd.DatetimeIndex(pd.to_datetime(np.atleast_1d(np.asarray(times))))
+    if t.tz is not None:
+        t = t.tz_convert("UTC").tz_localize(None)
+    return t.astype("datetime64[ns]")
+
+
+def _norm_lon(lon) -> np.ndarray:
+    """Longitudes -180..180 unchanged; 180..360 mapped to -180..0. Raise outside -180..360."""
+    lon = np.asarray(lon, dtype=float)
+    if np.any(lon < -180) or np.any(lon > 360):
+        raise ValueError("longitude must be within -180..180 or 0..360 degrees")
+    return np.where(lon > 180, lon - 360.0, lon)
+
+
+def features_for(times, lat, lon, horizon_h, table: pd.DataFrame,
+                 max_staleness: str = "2h", return_prelim: bool = False):
+    """The 31-column den_apx feature matrix for target points (REF ``build_features``).
+
+    Parameters
+    ----------
+    times : array-like of datetimes
+        Target times (naive UTC; tz-aware times are converted).
+    lat, lon : array-like or scalar
+        Latitude -90..90 and longitude (-180..180 or 0..360) in degrees.
+    horizon_h : float
+        Forecast horizon: drivers are read at availability <= t - horizon_h.
+    table : DataFrame
+        Driver table indexed by availability time ``T`` (from :func:`load_feat`
+        or :func:`drivers_from_raw`); must hold :data:`DRIVER_COLUMNS`, and
+        ``prelim`` if ``return_prelim``.
+    max_staleness : str
+        Driver rows older than this (relative to t - horizon_h) give NaN.
+    return_prelim : bool
+        Also return a boolean array: True where the driver row used is
+        preliminary (built from near-real-time data).
+
+    Returns
+    -------
+    X : DataFrame (n, 31), float32, columns :data:`FEATURE_COLUMNS`, aligned to ``times``
+    prelim : ndarray of bool (n,), only if ``return_prelim``
+    """
+    t = _naive_utc(times)
+    n = len(t)
+    lat = np.broadcast_to(np.asarray(lat, dtype=float), (n,))
+    if np.any(np.abs(lat) > 90):
+        raise ValueError("latitude must be within -90..90 degrees")
+    lon = np.broadcast_to(_norm_lon(lon), (n,))
+    df = pd.DataFrame({"DateTime": t, "lat": lat, "lon": lon})
+    X = build_features(df, table[list(DRIVER_COLUMNS)], horizon_h=horizon_h,
+                       max_staleness=max_staleness)
+    X = X[list(FEATURE_COLUMNS)].astype("float32")
+    if not return_prelim:
+        return X
+    pr = features_at(t, table[["prelim"]].astype("float64"), horizon_h, max_staleness)["prelim"]
+    return X, (pr.to_numpy() == 1.0)
+
+
+def _missing_mask(times, horizon_h, table, max_staleness="2h") -> np.ndarray:
+    """True where no driver row is within the staleness limit, or F10.7 is missing.
+
+    NaN lag or trend features (a single missing Dst hour in the look-back) are
+    allowed: XGBoost handles missing values, as in REF training.
+    """
+    f = features_at(_naive_utc(times), table[["Dst", "F107"]], horizon_h, max_staleness)
+    return (f["Dst"].isna() | f["F107"].isna()).to_numpy()
+
+
+def _time_ranges(t: pd.DatetimeIndex, gap="1h") -> list:
+    """Collapse sorted unique times into [(start, end), ...] runs separated by > gap."""
+    t = pd.DatetimeIndex(np.unique(t.to_numpy()))
+    if len(t) == 0:
+        return []
+    brk = np.flatnonzero(np.diff(t.to_numpy()) > pd.Timedelta(gap).to_timedelta64())
+    starts = np.r_[0, brk + 1]
+    ends = np.r_[brk, len(t) - 1]
+    return [(t[a], t[b]) for a, b in zip(starts, ends)]
+
+
+def check_coverage(times, horizon_h, table: pd.DataFrame, strict: bool = True,
+                   max_staleness: str = "2h"):
+    """Check that drivers exist for every target time at the given horizon.
+
+    A target time is *missing* if no driver row has availability within
+    ``max_staleness`` before ``t - horizon_h`` (a Dst gap longer than 2 h, or
+    a time beyond the store's coverage), or if no F10.7 value is known yet.
+
+    Parameters
+    ----------
+    strict : bool
+        True: raise ``ValueError`` listing the missing target-time ranges.
+        False: warn and return the mask.
+
+    Returns
+    -------
+    ndarray of bool: True where drivers are missing (all False if complete).
+    """
+    t = _naive_utc(times)
+    miss = _missing_mask(t, horizon_h, table, max_staleness)
+    if miss.any():
+        rng = _time_ranges(t[miss])
+        txt = ", ".join(f"{a} .. {b}" if a != b else f"{a}" for a, b in rng[:10])
+        if len(rng) > 10:
+            txt += f", ... ({len(rng)} ranges)"
+        if len(table):
+            cov = f"driver table covers T = {table.index.min()} .. {table.index.max()}"
+        else:
+            cov = "driver table is empty"
+        msg = (f"No driver data for {int(miss.sum())} of {len(t)} target times at horizon "
+               f"{horizon_h:g} h (target times {txt}); {cov}, max staleness {max_staleness}.")
+        if strict:
+            raise ValueError(msg)
+        warnings.warn(msg, stacklevel=2)
+    return miss
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Drivers from raw series
+# ─────────────────────────────────────────────────────────────────────────────
+def _empty_raw_dst():
+    return pd.DataFrame({"DateTime": pd.Series(dtype="datetime64[ns]"),
+                         "Dst": pd.Series(dtype="float32"),
+                         "src": pd.Series(dtype=object)})
+
+
+def _empty_raw_f107():
+    return pd.DataFrame({"Date": pd.Series(dtype="datetime64[ns]"),
+                         "F107": pd.Series(dtype="float32"),
+                         "src": pd.Series(dtype=object)})
+
+
+def _avail_dst(t, fs=SETTINGS):
+    return t + pd.Timedelta(hours=1) if fs.dst_label == "start" else t
+
+
+def _avail_f107(d, fs=SETTINGS):
+    return d + pd.Timedelta(hours=fs.f107_measure_hour + fs.f107_latency_h)
+
+
+def drivers_from_raw(raw_dst: pd.DataFrame, raw_f107: pd.DataFrame,
+                     settings: FeatureSettings | None = None) -> pd.DataFrame:
+    """The ``drivers`` table from the raw series (REF ``build_driver_table`` + flags).
+
+    Columns: the 24 :data:`DRIVER_COLUMNS` (float32), ``prelim``,
+    ``src_dst_last`` (source of the row's own Dst value) and ``src_f107_last``
+    (source of the latest F10.7 available at ``T``); index ``T``.
+
+    ``prelim`` rule: a raw value is near-real-time if its ``src`` is not in
+    :data:`ARCHIVE_SOURCES` (``omni2``, ``kyoto_prov``). EWMAs carry
+    information forward indefinitely, so ``prelim`` is True for every row with
+    ``T`` >= the availability time of the earliest near-real-time raw value
+    (Dst: label + 1 h; F10.7: date + 22 h), and False before it.
+    """
+    fs = settings or SETTINGS
+    rd = raw_dst.sort_values("DateTime")
+    rf = raw_f107.sort_values("Date")
+    dst = pd.Series(rd["Dst"].to_numpy(), index=pd.DatetimeIndex(rd["DateTime"]))
+    f107 = pd.Series(rf["F107"].to_numpy(), index=pd.DatetimeIndex(rf["Date"]))
+    tab = build_driver_table(prepare_dst(dst, fs.dst_label),
+                             prepare_f107(f107, fs.f107_measure_hour, fs.f107_latency_h), fs)
+    T = tab.index
+
+    # sources: Dst row's own value; latest F10.7 available at T
+    ds = pd.Series(rd["src"].astype(str).to_numpy(),
+                   index=_avail_dst(pd.DatetimeIndex(rd["DateTime"]), fs).astype("datetime64[ns]"))
+    ds = ds[rd["Dst"].notna().to_numpy()]
+    ds = ds[~ds.index.duplicated(keep="last")]
+    src_dst = ds.reindex(T).fillna("").to_numpy(dtype=object)
+    fsrc = pd.DataFrame({"T": _avail_f107(pd.DatetimeIndex(rf["Date"]), fs).astype("datetime64[ns]"),
+                         "s": rf["src"].astype(str).to_numpy()})[rf["F107"].notna().to_numpy()]
+    m = pd.merge_asof(pd.DataFrame({"T": T.astype("datetime64[ns]")}), fsrc.sort_values("T"),
+                      on="T", direction="backward")
+    src_f107 = m["s"].fillna("").to_numpy(dtype=object)
+
+    t_nrt = _first_nrt(rd, rf, fs)
+    out = tab.copy()
+    out["prelim"] = (T >= t_nrt) if t_nrt is not None else np.zeros(len(T), bool)
+    out["src_dst_last"] = src_dst
+    out["src_f107_last"] = src_f107
+    out.index.name = "T"
+    return out
+
+
+def _first_nrt(raw_dst, raw_f107, fs=SETTINGS):
+    """Availability time of the earliest near-real-time raw value (None if none)."""
+    cand = []
+    nd = raw_dst[~raw_dst["src"].isin(ARCHIVE_SOURCES) & raw_dst["Dst"].notna()]
+    if len(nd):
+        cand.append(_avail_dst(pd.Timestamp(nd["DateTime"].min()), fs))
+    nf = raw_f107[~raw_f107["src"].isin(ARCHIVE_SOURCES) & raw_f107["F107"].notna()]
+    if len(nf):
+        cand.append(_avail_f107(pd.Timestamp(nf["Date"].min()), fs))
+    return min(cand) if cand else None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Data sources (module level so tests can monkeypatch them)
+# ─────────────────────────────────────────────────────────────────────────────
+def _fetch_omni2(sdate, edate, local_dir=None) -> pd.DataFrame:
+    """OMNI2 hourly ``DateTime, Dst, F107`` (streamed; see :func:`mltdm.io.omni2_hourly`)."""
+    return mio.omni2_hourly(sdate, edate, cols=("Dst", "F107"), local_dir=local_dir)
+
+
+def _fetch_kyoto_prov(sdate, edate) -> pd.DataFrame:
+    """Kyoto provisional hourly ``DateTime, Dst``."""
+    return mio.kyoto_dst_rt(sdate, edate,
+                            base_url=mltdm.c_dat.get("kyoto_prov", KYOTO_PROV_URL))
+
+
+def _fetch_kyoto_rt(sdate, edate) -> pd.DataFrame:
+    """Kyoto real-time (quick-look) hourly ``DateTime, Dst``."""
+    return mio.kyoto_dst_rt(sdate, edate)
+
+
+def _fetch_f107_rt(sdate, edate) -> pd.DataFrame:
+    """CelesTrak observed daily ``Date, F107`` (``F10.7_ADJ``, the OMNI2 quantity)."""
+    return mio.f107_recent(sdate, edate)
+
+
+def _utcnow() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="UTC").tz_localize(None).as_unit("ns")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Raw-series assembly
+# ─────────────────────────────────────────────────────────────────────────────
+def _apply_source(cur: pd.DataFrame, new: pd.DataFrame, tcol: str, vcol: str,
+                  src: str, lo=None, hi_auth=None) -> pd.DataFrame:
+    """Merge the valid values ``new`` of source ``src`` into ``cur``.
+
+    ``new`` is authoritative over [lo, last new time] (default lo = first new
+    time): rows of ``cur`` inside that span are dropped and replaced by ``new``.
+    Rows of ``cur`` outside it are kept.
+    """
+    new = new[[tcol, vcol]].dropna()
+    if len(new) == 0:
+        return cur
+    new = new.drop_duplicates(tcol, keep="last").assign(src=src)
+    new[vcol] = new[vcol].astype("float32")
+    a = pd.Timestamp(new[tcol].min()) if lo is None else min(pd.Timestamp(lo), new[tcol].min())
+    b = pd.Timestamp(new[tcol].max())
+    keep = cur[(cur[tcol] < a) | (cur[tcol] > b)]
+    out = pd.concat([keep, new], ignore_index=True) if len(keep) else new.reset_index(drop=True)
+    return out.sort_values(tcol).reset_index(drop=True)
+
+
+def _last_of(cur, tcol, sources):
+    x = cur.loc[cur["src"].isin(sources), tcol]
+    return pd.Timestamp(x.max()) if len(x) else None
+
+
+def _assemble(raw_dst, raw_f107, sdate, edate, omni_from, local_dir=None):
+    """Update the raw series from all sources over [omni_from, edate].
+
+    1. OMNI2 is streamed from ``omni_from`` to ``edate``; it is authoritative
+       from ``omni_from`` to its last valid value (new values, revisions and
+       replacements of near-real-time values).
+    2. Kyoto provisional Dst fills the hours after the last OMNI2 Dst, then
+       Kyoto real-time Dst the hours after the last OMNI2/provisional value;
+       CelesTrak F10.7 fills the days after the last OMNI2 F10.7. Each is
+       authoritative over the span it returns; older values beyond that span
+       (e.g. real-time months no longer served) are kept.
+    """
+    sdate, edate = pd.Timestamp(sdate), pd.Timestamp(edate)
+    omni_from = max(pd.Timestamp(omni_from), sdate)
+    rd = raw_dst.copy()
+    rf = raw_f107.copy()
+
+    om = _fetch_omni2(omni_from, edate, local_dir)
+    om = om[(om["DateTime"] >= omni_from) & (om["DateTime"] <= edate)]
+    od = om[["DateTime", "Dst"]]
+    of = daily_from_hourly(pd.Series(om["F107"].to_numpy(), index=pd.DatetimeIndex(om["DateTime"])))
+    of = pd.DataFrame({"Date": of.index.astype("datetime64[ns]"), "F107": of.to_numpy()})
+    rd = _apply_source(rd, od, "DateTime", "Dst", "omni2", lo=omni_from)
+    rf = _apply_source(rf, of, "Date", "F107", "omni2", lo=omni_from.normalize())
+
+    # Dst tail: provisional, then real-time
+    hour = pd.Timedelta(hours=1)
+    now = _utcnow()
+    for src, fetch, higher in (("kyoto_prov", _fetch_kyoto_prov, ("omni2",)),
+                               ("kyoto_rt", _fetch_kyoto_rt, ("omni2", "kyoto_prov"))):
+        last = _last_of(rd, "DateTime", higher)
+        start = (last + hour) if last is not None else sdate
+        if start > edate:
+            continue
+        new = _try_fetch(fetch, src, start, edate)
+        if new is None:
+            continue
+        new = new[(new["DateTime"] >= start) & (new["DateTime"] <= edate)
+                  & (new["DateTime"] + hour <= now)]          # completed hours only
+        rd = _apply_source(rd, new, "DateTime", "Dst", src)
+
+    # F10.7 tail: CelesTrak observed
+    day = pd.Timedelta(days=1)
+    last = _last_of(rf, "Date", ("omni2",))
+    start = (last + day) if last is not None else sdate.normalize()
+    if start <= edate:
+        new = _try_fetch(_fetch_f107_rt, "celestrak", start, edate)
+        if new is not None:
+            new = new[(new["Date"] >= start) & (new["Date"] <= edate)]
+            rf = _apply_source(rf, new, "Date", "F107", "celestrak")
+
+    rd = rd[(rd["DateTime"] >= sdate) & (rd["DateTime"] <= edate)]
+    rf = rf[(rf["Date"] >= sdate.normalize()) & (rf["Date"] <= edate)]
+    return _clean_raw(rd, "DateTime", "Dst"), _clean_raw(rf, "Date", "F107")
+
+
+def _try_fetch(fetch, src, sdate, edate):
+    """Call a near-real-time fetcher; on a network/server error warn and return None.
+
+    A failing near-real-time source must not prevent building or updating the
+    archive part of the store; the next update fills the gap.
+    """
+    try:
+        return fetch(sdate, edate)
+    except (RuntimeError, OSError, ValueError, requests.exceptions.RequestException) as err:
+        warnings.warn(f"{src}: could not fetch {sdate} .. {edate} ({err}); "
+                      f"continuing without it", stacklevel=3)
+        return None
+
+
+def _clean_raw(df, tcol, vcol):
+    out = df[[tcol, vcol, "src"]].dropna(subset=[vcol]).sort_values(tcol).reset_index(drop=True)
+    out[tcol] = out[tcol].astype("datetime64[ns]")
+    out[vcol] = out[vcol].astype("float32")
+    out["src"] = out["src"].astype(str).astype(object)
+    return out
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Diffs (for logging)
+# ─────────────────────────────────────────────────────────────────────────────
+def _diff_raw(old, new, tcol, vcol):
+    """Counts: added / removed times, replaced (src changed), revised (same src, new value)."""
+    m = old.merge(new, on=tcol, how="outer", suffixes=("_o", "_n"), indicator=True)
+    both = m[m["_merge"] == "both"]
+    rep = both["src_o"] != both["src_n"]
+    rev = (~rep) & (both[f"{vcol}_o"] != both[f"{vcol}_n"])
+    return {"added": int((m["_merge"] == "right_only").sum()),
+            "removed": int((m["_merge"] == "left_only").sum()),
+            "replaced": int(rep.sum()), "revised": int(rev.sum()),
+            "replaced_from": {k: int(v) for k, v in both.loc[rep, "src_o"].value_counts().items()}}
+
+
+def _diff_drivers(old, new):
+    """Counts of driver rows added / removed / changed (values, prelim or sources)."""
+    if old is None or len(old) == 0:
+        return {"added": int(len(new)), "removed": 0, "changed": 0}
+    oi, ni = old.index, new.index
+    common = oi.intersection(ni)
+    o = old.loc[common]
+    n = new.loc[common]
+    a = o[list(DRIVER_COLUMNS)].to_numpy()
+    b = n[list(DRIVER_COLUMNS)].to_numpy()
+    diff = ~((a == b) | (np.isnan(a) & np.isnan(b)))
+    ch = diff.any(axis=1)
+    for c in ("prelim", "src_dst_last", "src_f107_last"):
+        ch |= (o[c].to_numpy() != n[c].to_numpy())
+    return {"added": int(len(ni.difference(oi))), "removed": int(len(oi.difference(ni))),
+            "changed": int(ch.sum())}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# HDF store
+# ─────────────────────────────────────────────────────────────────────────────
+def store_path(path=None) -> Path:
+    """The feature store: ``path`` or ``data_dir/apx_feat.hdf`` (mltdm.yaml ``apx_feat``)."""
+    if path is not None:
+        return Path(path)
+    return Path(mltdm.c_dat["data_dir"]) / mltdm.c_dat.get("apx_feat", "apx_feat.hdf")
+
+
+def _version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("mltdm")
+    except Exception:
+        return getattr(mltdm, "__version__", "unknown")
+
+
+def _read_store(path):
+    with pd.HDFStore(path, mode="r") as st:
+        rd = st["raw_dst"]
+        rf = st["raw_f107"]
+        drv = st["drivers"].set_index("T")
+        meta = json.loads(st["meta"]["json"].iloc[0])
+    for df, c in ((rd, "src"), (rf, "src")):
+        df[c] = df[c].astype(str).astype(object)
+    return rd, rf, drv, meta
+
+
+def read_meta(path=None) -> dict:
+    """The store's ``meta`` record (dict)."""
+    with pd.HDFStore(store_path(path), mode="r") as st:
+        return json.loads(st["meta"]["json"].iloc[0])
+
+
+def _write_store(path, raw_dst, raw_f107, drivers, meta):
+    """Write all keys to a temporary file in the same folder, then replace ``path``."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    os.close(fd)
+    try:
+        kw = dict(format="table", complevel=_COMPLEVEL, complib="zlib")
+        with pd.HDFStore(tmp, mode="w") as st:
+            st.put("raw_dst", raw_dst.reset_index(drop=True), data_columns=["DateTime"],
+                   min_itemsize={"src": _SRC_LEN}, **kw)
+            st.put("raw_f107", raw_f107.reset_index(drop=True), data_columns=["Date"],
+                   min_itemsize={"src": _SRC_LEN}, **kw)
+            d = drivers.reset_index()
+            st.put("drivers", d, data_columns=["T"],
+                   min_itemsize={"src_dst_last": _SRC_LEN, "src_f107_last": _SRC_LEN}, **kw)
+            txt = json.dumps(meta, default=str)
+            if len(txt) > _META_LEN:
+                raise ValueError("meta record too long")
+            st.put("meta", pd.DataFrame({"json": [txt]}), min_itemsize={"json": _META_LEN}, **kw)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _meta(raw_dst, raw_f107, drivers, sdate, edate, old=None, counts=None):
+    now = _utcnow()
+    od = raw_dst.loc[raw_dst["src"] == "omni2", "DateTime"]
+    of = raw_f107.loc[raw_f107["src"] == "omni2", "Date"]
+    pr = drivers.index[drivers["prelim"].to_numpy()]
+    meta = dict(old or {})
+    meta.update({
+        "build_time": (old or {}).get("build_time", str(now)),
+        "update_time": str(now),
+        "mltdm_version": _version(),
+        "pandas_version": pd.__version__,
+        "feature_settings": asdict(SETTINGS),
+        "driver_columns": list(DRIVER_COLUMNS),
+        "archive_sources": list(ARCHIVE_SOURCES),
+        "sdate": str(pd.Timestamp(sdate)),
+        "edate": str(pd.Timestamp(edate)),
+        "coverage_start": str(drivers.index.min()) if len(drivers) else None,
+        "coverage_end": str(drivers.index.max()) if len(drivers) else None,
+        "prelim_start": str(pr.min()) if len(pr) else None,
+        "last_omni2_dst": str(od.max()) if len(od) else None,
+        "last_omni2_f107": str(of.max()) if len(of) else None,
+        "last_dst": str(raw_dst["DateTime"].max()) if len(raw_dst) else None,
+        "last_f107": str(raw_f107["Date"].max()) if len(raw_f107) else None,
+        "n_dst_by_src": {k: int(v) for k, v in raw_dst["src"].value_counts().items()},
+        "n_f107_by_src": {k: int(v) for k, v in raw_f107["src"].value_counts().items()},
+        "n_drivers": int(len(drivers)),
+        "n_prelim": int(len(pr)),
+    })
+    if counts is not None:
+        meta["last_counts"] = counts
+    return meta
+
+
+def build_feat(sdate=DEFAULT_SDATE, edate=None, path=None, local_dir=None) -> Path:
+    """Build the driver-feature store from scratch.
+
+    Streams OMNI2 (Dst, F10.7) from ``sdate`` to ``edate``, fills the times
+    after the last OMNI2 value from Kyoto provisional and real-time Dst and
+    CelesTrak F10.7, computes the ``drivers`` table and writes the store
+    atomically.
+
+    Parameters
+    ----------
+    sdate : str or datetime
+        Start of the raw series (default 1995-01-01, as in REF training).
+    edate : str or datetime, optional
+        End (default: now, UTC).
+    path : str or Path, optional
+        Store file; default ``data_dir/apx_feat.hdf``.
+    local_dir : str, optional
+        Folder with omni2_YYYY.dat files, passed to :func:`mltdm.io.omni2_hourly`.
+
+    Returns
+    -------
+    Path of the store.
+    """
+    path = store_path(path)
+    sdate = pd.Timestamp(sdate)
+    edate = _utcnow() if edate is None else pd.Timestamp(edate)
+    print(f"Building den_apx driver store {path} for {sdate} .. {edate}")
+    rd, rf = _assemble(_empty_raw_dst(), _empty_raw_f107(), sdate, edate, sdate, local_dir)
+    drv = drivers_from_raw(rd, rf)
+    meta = _meta(rd, rf, drv, sdate, edate)
+    _write_store(path, rd, rf, drv, meta)
+    _log_summary(meta)
+    return path
+
+
+def update_feat(edate=None, path=None, local_dir=None) -> dict:
+    """Update the store: replace near-real-time values by archive data, extend to ``edate``.
+
+    1. Load the store.
+    2. Re-stream OMNI2 for every year from min(year of the earliest non-OMNI2
+       raw value, year after the last OMNI2 value, year of ``edate`` - 1) to
+       the year of ``edate``, and overwrite every raw value OMNI2 now
+       provides (replacing near-real-time values and picking up OMNI2
+       revisions of its own quick-look values).
+    3. Fill and extend from Kyoto provisional / real-time Dst and CelesTrak
+       F10.7 up to ``edate`` (default now).
+    4. Recompute the whole ``drivers`` table from the raw series (exact; see
+       the module docstring), write atomically, and log what changed.
+
+    Returns
+    -------
+    dict of counts: ``raw_dst`` / ``raw_f107`` (added, removed, replaced,
+    revised, replaced_from) and ``drivers`` (added, removed, changed).
+    """
+    path = store_path(path)
+    if not path.is_file():
+        raise FileNotFoundError(f"{path} not found; run build_feat() first")
+    rd0, rf0, drv0, meta0 = _read_store(path)
+    sdate = pd.Timestamp(meta0.get("sdate", DEFAULT_SDATE))
+    edate = _utcnow() if edate is None else pd.Timestamp(edate)
+    edate = max(edate, pd.Timestamp(meta0.get("edate", edate)))    # never truncate the store
+
+    years = [edate.year - 1]
+    nd = rd0.loc[rd0["src"] != "omni2", "DateTime"]
+    nf = rf0.loc[rf0["src"] != "omni2", "Date"]
+    for x in (nd, nf):
+        if len(x):
+            years.append(pd.Timestamp(x.min()).year)
+    for x, step in ((rd0.loc[rd0["src"] == "omni2", "DateTime"], pd.Timedelta(hours=1)),
+                    (rf0.loc[rf0["src"] == "omni2", "Date"], pd.Timedelta(days=1))):
+        years.append((pd.Timestamp(x.max()) + step).year if len(x) else sdate.year)
+    omni_from = max(pd.Timestamp(year=min(years), month=1, day=1), sdate)
+    print(f"Updating den_apx driver store {path} to {edate} (OMNI2 from {omni_from.year})")
+
+    rd, rf = _assemble(rd0, rf0, sdate, edate, omni_from, local_dir)
+    drv = drivers_from_raw(rd, rf)
+    counts = {"raw_dst": _diff_raw(rd0, rd, "DateTime", "Dst"),
+              "raw_f107": _diff_raw(rf0, rf, "Date", "F107"),
+              "drivers": _diff_drivers(drv0, drv)}
+    meta = _meta(rd, rf, drv, sdate, edate, old=meta0, counts=counts)
+    _write_store(path, rd, rf, drv, meta)
+    c = counts
+    print(f"Dst values: {c['raw_dst']['added']} added, {c['raw_dst']['replaced']} replaced "
+          f"{c['raw_dst']['replaced_from'] or ''}, {c['raw_dst']['revised']} revised, "
+          f"{c['raw_dst']['removed']} removed")
+    print(f"F10.7 values: {c['raw_f107']['added']} added, {c['raw_f107']['replaced']} replaced "
+          f"{c['raw_f107']['replaced_from'] or ''}, {c['raw_f107']['revised']} revised, "
+          f"{c['raw_f107']['removed']} removed")
+    print(f"Driver rows: {c['drivers']['added']} added, {c['drivers']['changed']} changed, "
+          f"{c['drivers']['removed']} removed")
+    _log_summary(meta)
+    return counts
+
+
+def _log_summary(meta):
+    print(f"Drivers T = {meta['coverage_start']} .. {meta['coverage_end']} "
+          f"({meta['n_drivers']} rows, {meta['n_prelim']} prelim); "
+          f"last OMNI2 Dst {meta['last_omni2_dst']}, F10.7 {meta['last_omni2_f107']}")
+
+
+def load_feat(sdate, edate, update: bool = True, path=None, local_dir=None):
+    """Driver rows for target times in [sdate, edate], building/updating the store if needed.
+
+    Reads the ``drivers`` rows with ``T`` in [sdate - 48 h - 2 h, edate]
+    (enough for any horizon up to 48 h and the 2 h staleness limit). If the
+    store does not exist it is built (1995 to now). If ``edate`` is beyond the
+    store's coverage, ``update`` is True and the store was last updated for a
+    time more than :data:`UPDATE_MIN_INTERVAL` before min(edate, now),
+    :func:`update_feat` is run first.
+
+    Returns
+    -------
+    table : DataFrame indexed by ``T`` (datetime64[ns]): DRIVER_COLUMNS,
+        ``prelim``, ``src_dst_last``, ``src_f107_last``
+    report : dict with ``coverage_start``, ``coverage_end`` (whole store),
+        ``n_rows``, ``n_prelim`` (in ``table``), ``prelim_start``,
+        ``last_omni2_dst``, ``last_omni2_f107``, ``updated``, ``path``
+    """
+    path = store_path(path)
+    sdate = _naive_utc(sdate)[0]
+    edate = _naive_utc(edate)[0]
+    updated = False
+    if not path.is_file():
+        build_feat(DEFAULT_SDATE, path=path, local_dir=local_dir)
+        updated = True
+    meta = read_meta(path)
+    cov_end = pd.Timestamp(meta["coverage_end"]) if meta.get("coverage_end") else None
+    need = min(edate, _utcnow())
+    if (update and not updated and (cov_end is None or edate > cov_end)
+            and need > pd.Timestamp(meta["edate"]) + UPDATE_MIN_INTERVAL):
+        update_feat(path=path, local_dir=local_dir)
+        updated = True
+        meta = read_meta(path)
+
+    lo = sdate - pd.Timedelta(hours=48) - pd.Timedelta(SETTINGS.max_staleness)
+    where = f"T >= Timestamp('{lo}') & T <= Timestamp('{edate}')"
+    tab = pd.read_hdf(path, "drivers", where=where).set_index("T")
+    tab.index = pd.DatetimeIndex(tab.index).astype("datetime64[ns]")
+    tab = tab.sort_index()
+    report = {"path": str(path), "updated": updated,
+              "coverage_start": meta.get("coverage_start"), "coverage_end": meta.get("coverage_end"),
+              "n_rows": int(len(tab)), "n_prelim": int(tab["prelim"].sum()),
+              "prelim_start": meta.get("prelim_start"),
+              "last_omni2_dst": meta.get("last_omni2_dst"),
+              "last_omni2_f107": meta.get("last_omni2_f107")}
+    return tab, report

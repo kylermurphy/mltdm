@@ -1,0 +1,501 @@
+"""den_apx driver features and the feature store (plan 8.2, 8.3, 8.5).
+
+Offline except ``test_features_for_vs_golden_local_omni2`` (slow), which reads
+local OMNI2 files (D:/data/OMNI/YEARLY_1HOUR or $MLTDM_OMNI2_DIR).
+"""
+import os
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from mltdm.den_apx import apx_feat as af
+
+OMNI2_DIR = Path(os.environ.get("MLTDM_OMNI2_DIR", "D:/data/OMNI/YEARLY_1HOUR"))
+H = pd.Timedelta(hours=1)
+D = pd.Timedelta(days=1)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# helpers
+# ─────────────────────────────────────────────────────────────────────────────
+def golden_inputs(golden):
+    dst = pd.Series(golden["dst_in"], index=pd.to_datetime(golden["dst_in_time"]))
+    f107 = pd.Series(golden["f107_in"], index=pd.to_datetime(golden["f107_in_date"]))
+    return dst, f107
+
+
+def raw_frames(dst, f107, src="omni2"):
+    rd = pd.DataFrame({"DateTime": dst.index, "Dst": dst.to_numpy(), "src": src}).dropna()
+    rf = pd.DataFrame({"Date": f107.index, "F107": f107.to_numpy(), "src": src}).dropna()
+    return af._clean_raw(rd, "DateTime", "Dst"), af._clean_raw(rf, "Date", "F107")
+
+
+def assert_frames_equal(a, b):
+    """Equal values (NaN == NaN), index and columns; string columns compared as str."""
+    assert list(a.columns) == list(b.columns)
+    assert a.index.equals(b.index)
+    for c in a.columns:
+        x, y = a[c], b[c]
+        if x.dtype.kind == "f" or y.dtype.kind == "f":
+            np.testing.assert_array_equal(x.to_numpy(float), y.to_numpy(float), err_msg=c)
+        else:
+            assert (x.astype(str).to_numpy() == y.astype(str).to_numpy()).all(), c
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8.2 golden equivalence
+# ─────────────────────────────────────────────────────────────────────────────
+def test_settings_and_columns(golden):
+    assert list(af.DRIVER_COLUMNS) == [str(c) for c in golden["drv_columns"]]
+    assert list(af.FEATURE_COLUMNS) == [str(c) for c in golden["feature_columns"]]
+    fs = af.FeatureSettings()
+    assert fs.dst_lags_h == (1, 2, 3, 6, 9, 12, 18, 24, 36, 48)
+    assert fs.f107_halflife == "13D" and fs.f107_measure_hour + fs.f107_latency_h == 22
+
+
+def test_driver_table_golden_window(golden):
+    dst, f107 = golden_inputs(golden)
+    tab = af.build_driver_table(af.prepare_dst(dst), af.prepare_f107(f107))
+    assert list(tab.columns) == [str(c) for c in golden["drv_columns"]]
+    T = pd.to_datetime(golden["drv_T"])
+    assert set(T).issubset(tab.index)
+    w = tab.loc[T]
+    assert (w.dtypes == np.float32).all()
+    np.testing.assert_allclose(w.to_numpy(), golden["drv_values"], atol=1e-5, rtol=0)
+    np.testing.assert_array_equal(np.isnan(w.to_numpy()), np.isnan(golden["drv_values"]))
+
+
+def test_drivers_from_raw_equals_ref_table(golden):
+    dst, f107 = golden_inputs(golden)
+    drv = af.drivers_from_raw(*raw_frames(dst, f107))
+    T = pd.to_datetime(golden["drv_T"])
+    np.testing.assert_allclose(drv.loc[T, list(af.DRIVER_COLUMNS)].to_numpy(),
+                               golden["drv_values"], atol=1e-5, rtol=0)
+    assert not drv["prelim"].any()
+    assert (drv["src_dst_last"] == "omni2").all()
+
+
+def golden_points(golden):
+    return (pd.to_datetime(golden["times"]), golden["lat"], golden["lon"])
+
+
+def test_geo_time_features_golden(golden, golden_X):
+    t, lat, lon = golden_points(golden)
+    g = af.geo_time_features(pd.DataFrame({"DateTime": t, "lat": lat, "lon": lon}))
+    for h in golden_X:
+        np.testing.assert_allclose(g.to_numpy(), golden_X[h][list(af.GEO_TIME_COLUMNS)].to_numpy(),
+                                   atol=1e-5, rtol=0)
+
+
+def test_lon_0_360_equivalent(golden):
+    t, lat, lon = golden_points(golden)
+    dst, f107 = golden_inputs(golden)
+    drv = af.drivers_from_raw(*raw_frames(dst, f107))
+    tt = pd.date_range("2015-03-05", periods=len(lon), freq="7min")
+    a = af.features_for(tt, lat, lon, 0, drv)
+    b = af.features_for(tt, lat, np.mod(lon, 360.0), 0, drv)
+    np.testing.assert_allclose(a.to_numpy(), b.to_numpy(), atol=1e-6)
+    with pytest.raises(ValueError):
+        af.features_for(tt[:1], 0.0, 361.0, 0, drv)
+    with pytest.raises(ValueError):
+        af.features_for(tt[:1], 91.0, 0.0, 0, drv)
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(not OMNI2_DIR.is_dir(), reason=f"local OMNI2 files not found ({OMNI2_DIR})")
+def test_features_for_vs_golden_local_omni2(golden, golden_X):
+    """features_for on a table from local OMNI2 1995 .. 2025-06-01 (REF's span) = X_hHH."""
+    om = af._fetch_omni2("1995-01-01", "2025-06-01", local_dir=str(OMNI2_DIR))
+    dst = pd.Series(om["Dst"].to_numpy(), index=pd.DatetimeIndex(om["DateTime"]))
+    f107 = af.daily_from_hourly(pd.Series(om["F107"].to_numpy(), index=pd.DatetimeIndex(om["DateTime"])))
+    drv = af.drivers_from_raw(*raw_frames(dst, f107))
+    t, lat, lon = golden_points(golden)
+    for h, Xg in golden_X.items():
+        X, pr = af.features_for(t, lat, lon, h, drv, return_prelim=True)
+        assert list(X.columns) == list(Xg.columns)
+        assert (X.dtypes == np.float32).all()
+        np.testing.assert_allclose(X.to_numpy(), Xg.to_numpy(), atol=1e-5, rtol=0, err_msg=f"h{h}")
+        assert not pr.any()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8.3 causality
+# ─────────────────────────────────────────────────────────────────────────────
+def truncate_raw(rd, rf, issue):
+    """Raw values available at or before ``issue``."""
+    return (rd[rd["DateTime"] + H <= issue].reset_index(drop=True),
+            rf[rf["Date"] + pd.Timedelta(hours=22) <= issue].reset_index(drop=True))
+
+
+@pytest.mark.parametrize("tau", [0, 1, 3, 6, 24, 48])
+def test_causality_truncated_table(golden, tau):
+    dst, f107 = golden_inputs(golden)
+    rd, rf = raw_frames(dst, f107)
+    full = af.drivers_from_raw(rd, rf)
+    rng = np.random.default_rng(tau)
+    t0, t1 = pd.Timestamp("2015-01-15"), pd.Timestamp("2015-03-31 23:00")
+    ts = t0 + pd.to_timedelta(rng.uniform(0, (t1 - t0).total_seconds(), 12), unit="s")
+    ts = ts.append(pd.DatetimeIndex(["2015-03-10 07:30", "2015-03-12 21:59",
+                                     "2015-03-12 22:00"]) + pd.Timedelta(hours=tau))
+    for t in ts:
+        part = af.drivers_from_raw(*truncate_raw(rd, rf, t - pd.Timedelta(hours=tau)))
+        a = af.features_for([t], 10.0, 20.0, tau, full)
+        b = af.features_for([t], 10.0, 20.0, tau, part)
+        np.testing.assert_array_equal(a.to_numpy(), b.to_numpy(), err_msg=str(t))
+
+
+def test_f107_available_at_22ut_and_dst_at_h_plus_1():
+    hours = pd.date_range("2020-01-01", "2020-03-31 23:00", freq="h")
+    dst = pd.Series(np.arange(len(hours)) % 50 - 25.0, index=hours)
+    days = pd.date_range("2020-01-01", "2020-03-31", freq="D")
+    f107 = pd.Series(70.0 + np.arange(len(days)), index=days)
+    drv = af.drivers_from_raw(*raw_frames(dst, f107))
+    d = pd.Timestamp("2020-03-10")
+    x = af.features_for([d + pd.Timedelta("21:59:59"), d + pd.Timedelta(hours=22)], 0, 0, 0, drv)
+    assert x["F107"].iloc[0] == f107[d - D]
+    assert x["F107"].iloc[1] == f107[d]
+    # Dst labelled H (start of hour) is first seen at H + 1 h
+    h = pd.Timestamp("2020-03-10 05:00")
+    x = af.features_for([h + pd.Timedelta("59min"), h + H], 0, 0, 0, drv)
+    assert x["Dst"].iloc[0] == dst[h - H]
+    assert x["Dst"].iloc[1] == dst[h]
+    # horizon: at t with tau = 6 h, the drivers known at t - 6 h
+    x6 = af.features_for([h + pd.Timedelta(hours=7)], 0, 0, 6, drv)
+    assert x6["Dst"].iloc[0] == dst[h]
+
+
+def test_staleness_gap_nan_and_check_coverage():
+    hours = pd.date_range("2020-01-01", "2020-03-31 23:00", freq="h")
+    dst = pd.Series(-10.0, index=hours)
+    dst[(hours >= "2020-03-10 10:00") & (hours <= "2020-03-10 13:00")] = np.nan
+    days = pd.date_range("2020-01-01", "2020-03-31", freq="D")
+    drv = af.drivers_from_raw(*raw_frames(dst, pd.Series(100.0, index=days)))
+    # last row before the gap: label 09:00 -> T = 10:00, usable until 12:00
+    ok = pd.DatetimeIndex(["2020-03-10 12:00"])
+    bad = pd.DatetimeIndex(["2020-03-10 12:30", "2020-03-10 14:00"])
+    assert not af.features_for(ok, 0, 0, 0, drv)["Dst"].isna().any()
+    assert af.features_for(bad, 0, 0, 0, drv)["Dst"].isna().all()
+    assert not af.check_coverage(ok, 0, drv).any()
+    with pytest.raises(ValueError, match="2020-03-10 12:30"):
+        af.check_coverage(ok.append(bad), 0, drv)
+    with pytest.warns(UserWarning):
+        m = af.check_coverage(ok.append(bad), 0, drv, strict=False)
+    assert m.tolist() == [False, True, True]
+    # beyond coverage and at a horizon
+    with pytest.raises(ValueError, match="horizon 6 h"):
+        af.check_coverage(pd.DatetimeIndex(["2020-04-01 09:00"]), 6, drv)
+    assert not af.check_coverage(pd.DatetimeIndex(["2020-04-01 06:00"]), 6, drv).any()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 8.5 store: synthetic world with monkeypatched sources
+# ─────────────────────────────────────────────────────────────────────────────
+class World:
+    """Synthetic truth plus per-source availability; the fetchers read from it."""
+
+    def __init__(self, seed=0):
+        rng = np.random.default_rng(seed)
+        self.hours = pd.date_range("2018-01-01", "2021-03-31 23:00", freq="h")
+        self.dst = pd.Series(np.round(np.cumsum(rng.normal(0, 3, len(self.hours))) % 120 - 80),
+                             index=self.hours)
+        self.days = pd.date_range("2018-01-01", "2021-03-31", freq="D")
+        self.f107 = pd.Series(np.round(100 + 30 * np.sin(np.arange(len(self.days)) / 40)
+                                       + rng.normal(0, 5, len(self.days)), 1), index=self.days)
+        self.rt_offset = 3.0            # real-time values differ from final ones
+        self.cel_offset = 0.5
+        self.omni_end_dst = pd.Timestamp("2020-06-30 23:00")
+        self.omni_end_f107 = pd.Timestamp("2020-06-29")
+        self.prov_end = None            # no provisional data by default
+        self.rt_start = pd.Timestamp("2018-01-01")
+        self.rt_end = pd.Timestamp("2021-03-31 23:00")
+        self.cel_end = pd.Timestamp("2021-03-31")
+        self.revised = {}               # OMNI2 Dst revisions {time: value}
+        self.calls = []
+
+    def omni2(self, sdate, edate, local_dir=None):
+        self.calls.append(("omni2", pd.Timestamp(sdate), pd.Timestamp(edate)))
+        # yearly files: whole years are streamed, then clipped like omni2_hourly
+        s, e = pd.Timestamp(sdate), pd.Timestamp(edate)
+        h = self.hours[(self.hours >= s) & (self.hours <= e)]
+        dst = self.dst.reindex(h).copy()
+        for k, v in self.revised.items():
+            if k in dst.index:
+                dst[k] = v
+        dst[h > self.omni_end_dst] = np.nan
+        f = self.f107.reindex(h.normalize()).to_numpy().copy()
+        f[h.normalize() > self.omni_end_f107] = np.nan
+        return pd.DataFrame({"DateTime": h, "Dst": dst.to_numpy(), "F107": f})
+
+    def prov(self, sdate, edate):
+        self.calls.append(("prov", pd.Timestamp(sdate), pd.Timestamp(edate)))
+        h = self.hours[(self.hours >= sdate) & (self.hours <= edate)]
+        if self.prov_end is not None:
+            h = h[h <= self.prov_end]
+        else:
+            h = h[:0]
+        return pd.DataFrame({"DateTime": h, "Dst": self.dst.reindex(h).to_numpy()})
+
+    def rt(self, sdate, edate):
+        self.calls.append(("rt", pd.Timestamp(sdate), pd.Timestamp(edate)))
+        h = self.hours[(self.hours >= max(pd.Timestamp(sdate), self.rt_start))
+                       & (self.hours <= min(pd.Timestamp(edate), self.rt_end))]
+        return pd.DataFrame({"DateTime": h, "Dst": self.dst.reindex(h).to_numpy() + self.rt_offset})
+
+    def cel(self, sdate, edate):
+        self.calls.append(("cel", pd.Timestamp(sdate), pd.Timestamp(edate)))
+        d = self.days[(self.days >= sdate) & (self.days <= min(pd.Timestamp(edate), self.cel_end))]
+        return pd.DataFrame({"Date": d, "F107": self.f107.reindex(d).to_numpy() + self.cel_offset,
+                             "type": "OBS"})
+
+
+@pytest.fixture
+def world(monkeypatch):
+    w = World()
+    monkeypatch.setattr(af, "_fetch_omni2", w.omni2)
+    monkeypatch.setattr(af, "_fetch_kyoto_prov", w.prov)
+    monkeypatch.setattr(af, "_fetch_kyoto_rt", w.rt)
+    monkeypatch.setattr(af, "_fetch_f107_rt", w.cel)
+    monkeypatch.setattr(af, "_utcnow", lambda: pd.Timestamp("2021-06-01"))
+    return w
+
+
+SD = "2018-06-01"
+
+
+def read(path):
+    rd, rf, drv, meta = af._read_store(path)
+    return rd, rf, drv, meta
+
+
+def assert_stores_equal(p1, p2):
+    a, b = read(p1), read(p2)
+    for x, y in zip(a[:3], b[:3]):
+        assert_frames_equal(x, y)
+
+
+def test_build(world, tmp_path):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-12-31 23:00", path=p)
+    rd, rf, drv, meta = read(p)
+    assert rd["DateTime"].min() == pd.Timestamp(SD)
+    assert rd["DateTime"].max() == pd.Timestamp("2020-12-31 23:00")
+    assert set(rd["src"]) == {"omni2", "kyoto_rt"}
+    assert rd.loc[rd["src"] == "omni2", "DateTime"].max() == world.omni_end_dst
+    assert rd.loc[rd["src"] == "kyoto_rt", "DateTime"].min() == world.omni_end_dst + H
+    assert rf.loc[rf["src"] == "celestrak", "Date"].min() == world.omni_end_f107 + D
+    assert list(drv.columns) == list(af.DRIVER_COLUMNS) + ["prelim", "src_dst_last", "src_f107_last"]
+    assert drv.index.dtype == "datetime64[ns]"
+    # prelim from the first near-real-time value: F10.7 2020-06-30 available 22:00
+    t_nrt = min(world.omni_end_dst + 2 * H, world.omni_end_f107 + D + pd.Timedelta(hours=22))
+    assert drv.index[drv["prelim"]].min() == t_nrt
+    assert not drv.loc[drv.index < t_nrt, "prelim"].any() and drv.loc[drv.index >= t_nrt, "prelim"].all()
+    assert meta["last_omni2_dst"] == str(world.omni_end_dst)
+    assert meta["last_omni2_f107"] == str(world.omni_end_f107)
+    assert meta["n_prelim"] == int(drv["prelim"].sum())
+    assert meta["feature_settings"]["f107_halflife"] == "13D"
+    # drivers identical to the ported REF table on the same raw series
+    ref = af.build_driver_table(
+        af.prepare_dst(pd.Series(rd["Dst"].to_numpy(), index=pd.DatetimeIndex(rd["DateTime"]))),
+        af.prepare_f107(pd.Series(rf["F107"].to_numpy(), index=pd.DatetimeIndex(rf["Date"]))))
+    assert_frames_equal(drv[list(af.DRIVER_COLUMNS)], ref)
+    # no temporary files left
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["s.hdf"]
+
+
+def test_build_with_provisional(world, tmp_path):
+    world.prov_end = pd.Timestamp("2020-09-30 23:00")
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-12-31 23:00", path=p)
+    rd, rf, drv, meta = read(p)
+    s = rd.set_index("DateTime")["src"]
+    assert s[world.omni_end_dst] == "omni2"
+    assert s[world.omni_end_dst + H] == "kyoto_prov"
+    assert s[world.prov_end] == "kyoto_prov" and s[world.prov_end + H] == "kyoto_rt"
+    # provisional is archive quality: first prelim Dst is the first real-time value
+    # (F10.7 from CelesTrak starts earlier)
+    assert drv.loc[world.prov_end + H, "src_dst_last"] == "kyoto_prov"
+    assert drv.loc[world.prov_end + 2 * H, "src_dst_last"] == "kyoto_rt"
+
+
+@pytest.mark.parametrize("t1", ["2020-03-15 12:00", "2020-10-15 06:00"])
+def test_build_then_update_equals_single_build(world, tmp_path, t1):
+    world.prov_end = pd.Timestamp("2020-08-31 23:00")
+    t2 = "2021-02-28 23:00"
+    p1, p2 = tmp_path / "a.hdf", tmp_path / "b.hdf"
+    af.build_feat(SD, t1, path=p1)
+    counts = af.update_feat(t2, path=p1)
+    af.build_feat(SD, t2, path=p2)
+    assert_stores_equal(p1, p2)
+    assert counts["drivers"]["added"] > 0
+    # a second update changes nothing
+    c2 = af.update_feat(t2, path=p1)
+    assert c2["raw_dst"] == {"added": 0, "removed": 0, "replaced": 0, "revised": 0, "replaced_from": {}}
+    assert c2["drivers"] == {"added": 0, "removed": 0, "changed": 0}
+    assert_stores_equal(p1, p2)
+
+
+def test_update_replaces_prelim_and_picks_up_revisions(world, tmp_path):
+    p, pref = tmp_path / "s.hdf", tmp_path / "ref.hdf"
+    t2 = "2020-12-31 23:00"
+    af.build_feat(SD, t2, path=p)
+    rd0, rf0, drv0, _ = read(p)
+    n_rt_jul_oct = int(((rd0["src"] == "kyoto_rt") & (rd0["DateTime"] <= "2020-10-31 23:00")).sum())
+    assert n_rt_jul_oct == 4 * 31 * 24 - 24       # Jul..Oct 2020
+    assert drv0.loc["2020-08-01", "prelim"].all()
+
+    # archive data arrive for Jul..Oct, and OMNI2 revises a value from March
+    world.omni_end_dst = pd.Timestamp("2020-10-31 23:00")
+    world.omni_end_f107 = pd.Timestamp("2020-10-31")
+    trev = pd.Timestamp("2020-03-15 12:00")
+    world.revised = {trev: world.dst[trev] + 7.0}
+    world.calls.clear()
+    counts = af.update_feat(t2, path=p)
+    assert ("omni2", pd.Timestamp("2019-01-01"), pd.Timestamp(t2)) in world.calls
+
+    rd, rf, drv, meta = read(p)
+    s = rd.set_index("DateTime")
+    assert (s.loc[:"2020-10-31 23:00", "src"] == "omni2").all()
+    assert (s.loc["2020-11-01":, "src"] == "kyoto_rt").all()
+    assert s.loc[trev, "Dst"] == world.dst[trev] + 7.0
+    c = counts["raw_dst"]
+    assert c["replaced"] == n_rt_jul_oct and c["replaced_from"] == {"kyoto_rt": n_rt_jul_oct}
+    assert c["revised"] == 1 and c["added"] == 0
+    assert counts["raw_f107"]["replaced"] == (world.omni_end_f107 - pd.Timestamp("2020-06-29")).days
+    # prelim now starts at the first real-time Dst (label 2020-11-01 00:00, available 01:00)
+    assert drv.index[drv["prelim"]].min() == pd.Timestamp("2020-11-01 01:00")
+    assert not drv.loc["2020-08-01", "prelim"].any()
+    assert meta["last_omni2_dst"] == "2020-10-31 23:00:00"
+    # identical to a build from the final data
+    af.build_feat(SD, t2, path=pref)
+    assert_stores_equal(p, pref)
+
+
+def test_update_extends_old_store(world, tmp_path):
+    """A store whose raw data are all OMNI2 and end long before edate is extended."""
+    world.omni_end_dst = pd.Timestamp("2021-03-31 23:00")
+    world.omni_end_f107 = pd.Timestamp("2021-03-31")
+    p, pref = tmp_path / "s.hdf", tmp_path / "ref.hdf"
+    af.build_feat(SD, "2018-12-31 23:00", path=p)
+    af.update_feat("2021-03-31 23:00", path=p)
+    af.build_feat(SD, "2021-03-31 23:00", path=pref)
+    assert_stores_equal(p, pref)
+
+
+def test_atomic_write_failure_keeps_old_store(world, tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-10-31 23:00", path=p)
+    before = read(p)
+    orig = pd.HDFStore.put
+
+    def failing_put(self, key, value, *a, **k):
+        if key == "drivers":
+            raise OSError("disk full (simulated)")
+        return orig(self, key, value, *a, **k)
+
+    monkeypatch.setattr(pd.HDFStore, "put", failing_put)
+    with pytest.raises(OSError, match="simulated"):
+        af.update_feat("2020-12-31 23:00", path=p)
+    monkeypatch.setattr(pd.HDFStore, "put", orig)
+    after = read(p)
+    for x, y in zip(before[:3], after[:3]):
+        assert_frames_equal(x, y)
+    assert before[3] == after[3]
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["s.hdf"]
+
+    # failure at the final replace also leaves the old file
+    def bad_replace(a, b):
+        raise OSError("replace failed (simulated)")
+
+    monkeypatch.setattr(af.os, "replace", bad_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        af.update_feat("2020-12-31 23:00", path=p)
+    assert read(p)[3] == before[3]
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["s.hdf"]
+
+
+def test_update_missing_store(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        af.update_feat(path=tmp_path / "none.hdf")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# load_feat
+# ─────────────────────────────────────────────────────────────────────────────
+def test_load_feat_where_range_and_report(world, tmp_path):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-12-31 23:00", path=p)
+    s, e = pd.Timestamp("2020-05-10 06:00"), pd.Timestamp("2020-05-12 18:00")
+    tab, rep = af.load_feat(s, e, path=p)
+    assert tab.index.min() == s - pd.Timedelta(hours=50)
+    assert tab.index.max() == e
+    assert tab.index.dtype == "datetime64[ns]" and tab.index.is_monotonic_increasing
+    assert rep["updated"] is False and rep["n_prelim"] == 0
+    assert rep["coverage_end"] == "2021-01-01 00:00:00"
+    assert rep["last_omni2_dst"] == str(world.omni_end_dst)
+    # features from the loaded rows equal those from the full table, at every horizon
+    _, _, full, _ = read(p)
+    tt = pd.date_range(s, e, freq="37min")
+    for h in (0, 6, 48):
+        a, pa = af.features_for(tt, 30.0, 200.0, h, tab, return_prelim=True)
+        b = af.features_for(tt, 30.0, 200.0, h, full)
+        np.testing.assert_array_equal(a.to_numpy(), b.to_numpy())
+        assert not pa.any()
+    tab2, rep2 = af.load_feat("2020-12-01", "2020-12-02", path=p)
+    assert rep2["n_prelim"] == len(tab2) > 0
+    _, pr = af.features_for(["2020-12-01 12:00"], 0, 0, 0, tab2, return_prelim=True)
+    assert pr.tolist() == [True]
+
+
+def test_load_feat_builds_and_auto_updates(world, tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    monkeypatch.setattr(af, "_utcnow", lambda: pd.Timestamp("2020-10-01 00:00"))
+    monkeypatch.setattr(af, "DEFAULT_SDATE", SD)
+    tab, rep = af.load_feat("2020-09-01", "2020-09-30", path=p)        # store missing -> build
+    assert p.is_file() and rep["updated"] is True
+    assert rep["coverage_end"] == "2020-10-01 00:00:00"
+    # within coverage: no update
+    _, rep = af.load_feat("2020-09-01", "2020-09-30", path=p)
+    assert rep["updated"] is False
+    # later: edate beyond coverage -> update first
+    monkeypatch.setattr(af, "_utcnow", lambda: pd.Timestamp("2020-11-15 06:30"))
+    tab, rep = af.load_feat("2020-11-10", "2020-11-16", path=p)
+    assert rep["updated"] is True
+    assert rep["coverage_end"] == "2020-11-15 06:00:00"   # completed hours only
+    assert tab.index.max() == pd.Timestamp("2020-11-15 06:00")
+    # immediately again (within UPDATE_MIN_INTERVAL): no second update
+    _, rep = af.load_feat("2020-11-10", "2020-11-16", path=p)
+    assert rep["updated"] is False
+    _, rep = af.load_feat("2020-11-10", "2020-11-16", update=False, path=p)
+    assert rep["updated"] is False
+
+
+def test_nrt_source_failure_is_not_fatal(world, tmp_path, monkeypatch):
+    def down(sdate, edate):
+        raise RuntimeError("Could not reach server (simulated)")
+
+    monkeypatch.setattr(af, "_fetch_kyoto_rt", down)
+    monkeypatch.setattr(af, "_fetch_f107_rt", down)
+    p = tmp_path / "s.hdf"
+    with pytest.warns(UserWarning, match="simulated"):
+        af.build_feat(SD, "2020-12-31 23:00", path=p)
+    rd, rf, drv, meta = read(p)
+    assert set(rd["src"]) == {"omni2"} and set(rf["src"]) == {"omni2"}
+    assert meta["n_prelim"] == 0
+    # sources back: the next update fills the tail
+    monkeypatch.setattr(af, "_fetch_kyoto_rt", world.rt)
+    monkeypatch.setattr(af, "_fetch_f107_rt", world.cel)
+    af.update_feat("2020-12-31 23:00", path=p)
+    af.build_feat(SD, "2020-12-31 23:00", path=tmp_path / "ref.hdf")
+    assert_stores_equal(p, tmp_path / "ref.hdf")
+
+
+def test_update_with_earlier_edate_does_not_truncate(world, tmp_path):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-12-31 23:00", path=p)
+    before = read(p)
+    c = af.update_feat("2020-08-01", path=p)
+    assert c["raw_dst"]["removed"] == 0 and c["drivers"]["removed"] == 0
+    for x, y in zip(before[:3], read(p)[:3]):
+        assert_frames_equal(x, y)
