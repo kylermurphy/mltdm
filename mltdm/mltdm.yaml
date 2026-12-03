@@ -19,3 +19,11 @@ omni: https://spdf.gsfc.nasa.gov/pub/data/omni/high_res_omni/
 # Link to most recent release on Zenodo 
 zenodo: https://doi.org/10.5281/zenodo.15091330
 
+
+# den_apx drivers
+# OMNI2 hourly (omni2_YYYY.dat), archive Dst and F10.7; streamed into memory, never saved
+omni2: https://spdf.gsfc.nasa.gov/pub/data/omni/low_res_omni/
+# Kyoto WDC real-time (quick-look) Dst, monthly files; the server keeps only the current and previous month
+kyoto_rt: https://wdc.kugi.kyoto-u.ac.jp/dst_realtime/
+# Recent F10.7: CelesTrak F10.7_ADJ, observed rows only (equals OMNI2 F10.7, see docs/den_apx_f107_check.md)
+f107_rt: https://celestrak.org/SpaceData/SW-All.csv

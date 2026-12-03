@@ -68,9 +68,15 @@ class config():
         # recent release
         # need to resolve the redirect so we
         # can download all the needed files
+        # fall back to the unresolved link if offline/slow so that
+        # importing mltdm never hangs or fails without a network
         if 'zenodo' in dat:
-            z_url = requests.get(dat['zenodo'])
-            dat['zenodo'] = z_url.url+'/'            
+            try:
+                z_url = requests.get(dat['zenodo'], timeout=10)
+                dat['zenodo'] = z_url.url+'/'
+            except requests.exceptions.RequestException:
+                print(f"Could not resolve {dat['zenodo']} (offline?); using the unresolved link.")
+                dat['zenodo'] = dat['zenodo'].rstrip('/')+'/'
         
         if False in kl:
             print(f'The configuration file {self.yaml}') 

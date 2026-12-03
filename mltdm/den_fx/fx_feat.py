@@ -178,13 +178,14 @@ def load_prelim_feat(sdate: str=None, edate: str=None):
     omni_cols = ['SYM_H index', 'AE', 'DateTime']
 
     try:
+        print('hi')
         omni_data = io.omni(sdate=sdate, edate=edate)[omni_cols].dropna(subset=['SYM_H index'])
 
         gd_omni = (omni_data['DateTime'] >= sdate) & (omni_data['DateTime'] <= edate)
         omni_data = omni_data[gd_omni]
     except:
-
         omni_data = pd.DataFrame({'DateTime':[]})
+        ky_df=-1
     
     # check what data we are missing
     # if we are missing more than 1 hour
@@ -223,13 +224,15 @@ def load_prelim_feat(sdate: str=None, edate: str=None):
     neu_edate = pd.to_datetime(edate)+relativedelta(days=1)
 
     try:
-        f107times, f107, _, f107b = processIndices.getCLSF107(neu_sdate.strftime("%Y-%m-%d"), 
-                                                          neu_edate.strftime("%Y-%m-%d"), 
-                                                          truncate=False, rewrite=True)
-    except Exception as e:
+        print('Getting Celest') 
         f107times, f107, _, f107b = processIndices.getCelestTrackInd(
                                         dateStart=neu_sdate.strftime("%Y-%m-%d"),
                                         dateEnd=neu_edate.strftime("%Y-%m-%d"))
+    except Exception as e:
+        f107times, f107, _, f107b = processIndices.getCLSF107(neu_sdate.strftime("%Y-%m-%d"), 
+                                                          neu_edate.strftime("%Y-%m-%d"), 
+                                                          truncate=False, rewrite=True)
+        
     
     # get neuvac Soloman bands
     neuvacIrrSolomon, _, _, _ = neuvac.neuvacEUV(f107, f107b, bands='SOLOMON')

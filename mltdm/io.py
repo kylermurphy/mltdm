@@ -5,6 +5,7 @@ import requests
 import pathlib
 import functools
 import shutil
+from io import StringIO
 
 #from tqdm.auto import tqdm
 from tqdm import tqdm
@@ -310,3 +311,278 @@ def stream_kyoto_dst(url: str):
                 l_df.append(pd.DataFrame({'DateTime':tr,'DST':dst}))
 
     return pd.concat(l_df, ignore_index=True)
+
+
+# ---------------------------------------------------------------------------
+# den_apx drivers: OMNI2 hourly (archive), Kyoto real-time Dst and recent
+# F10.7 (near-real-time). Nothing here writes data files to disk.
+# ---------------------------------------------------------------------------
+
+# OMNI2 hourly (low_res_omni/omni2_YYYY.dat): 55 whitespace separated words
+# per line. 0-based word index and fill value of the columns we read, as in
+# omni2.text and DataIO's data_io.omni.get_1h (used to train den_apx).
+# Values >= fill are missing.
+_OMNI2_NWORDS = 55
+_OMNI2_COLS = {'Dst': (40, 99999.),   # word 41, nT
+               'F107': (50, 999.9)}   # word 51, sfu (daily value repeated each hour)
+
+_TIMEOUT = 30  # seconds, connect and read timeouts for driver requests
+
+
+def _omni2_cols(cols):
+    cols = [cols] if isinstance(cols, str) else list(cols)
+    bad = [c for c in cols if c not in _OMNI2_COLS]
+    if bad:
+        raise ValueError(f'Unknown OMNI2 column(s) {bad}; '
+                         f'available: {list(_OMNI2_COLS)}')
+    return cols
+
+
+def _parse_omni2(data, cols=('Dst', 'F107')):
+    """Parse the text of an OMNI2 hourly file (omni2_YYYY.dat).
+
+    Parameters
+    ----------
+    data : str or bytes
+        Content of the file.
+    cols : sequence of str
+        Columns to return, from 'Dst' and 'F107'.
+
+    Returns
+    -------
+    Pandas dataframe with DateTime (start of hour, naive UTC) and the
+    requested columns as float; fill values (>= fill) are NaN.
+    """
+    cols = _omni2_cols(cols)
+    if isinstance(data, (bytes, bytearray)):
+        data = data.decode('ascii', errors='replace')
+
+    first = next((ln for ln in data.splitlines() if ln.strip()), None)
+    if first is None:
+        return pd.DataFrame({'DateTime': pd.Series(dtype='datetime64[ns]'),
+                             **{c: pd.Series(dtype='float64') for c in cols}})
+    if len(first.split()) != _OMNI2_NWORDS:
+        raise ValueError(f'Not an OMNI2 hourly file: expected {_OMNI2_NWORDS} '
+                         f'words per line, found {len(first.split())}')
+
+    idx = [_OMNI2_COLS[c][0] for c in cols]
+    dat = pd.read_csv(StringIO(data), sep=r'\s+', header=None,
+                      usecols=[0, 1, 2] + idx)
+
+    out = pd.DataFrame()
+    out['DateTime'] = (pd.to_datetime(dat[0].astype(str), format='%Y')
+                       + pd.to_timedelta(dat[1] - 1, unit='D')
+                       + pd.to_timedelta(dat[2], unit='h')).astype('datetime64[ns]')
+    for c in cols:
+        i, fill = _OMNI2_COLS[c]
+        v = dat[i].astype('float64')
+        out[c] = v.where(v < fill)
+
+    return out
+
+
+def omni2_hourly(sdate, edate, cols=('Dst', 'F107'),
+                 http_path: str=None, local_dir: str=None):
+    """Hourly OMNI2 Dst and F10.7, the archive drivers of den_apx.
+
+    Each yearly file omni2_YYYY.dat is streamed into memory and parsed; it
+    is never written to disk. With ``local_dir`` the yearly files are read
+    from a local folder instead (e.g. a local OMNI mirror).
+
+    Parameters
+    ----------
+    sdate, edate : str or datetime
+        Start and end time; rows with sdate <= DateTime <= edate are returned.
+    cols : sequence of str, optional
+        Columns to return, from 'Dst' and 'F107'.
+    http_path : str, optional
+        Directory URL of the OMNI2 files, by default mltdm.yaml 'omni2' or
+        https://spdf.gsfc.nasa.gov/pub/data/omni/low_res_omni/
+    local_dir : str, optional
+        Folder holding omni2_YYYY.dat files; if given nothing is downloaded.
+
+    Returns
+    -------
+    Pandas dataframe with DateTime (start of the hour, naive UTC) and the
+    requested columns; fill values are NaN. Years without a file (e.g. the
+    future) are skipped with a message.
+    """
+    cols = _omni2_cols(cols)
+    if http_path is None:
+        http_path = mltdm.c_dat.get(
+            'omni2', 'https://spdf.gsfc.nasa.gov/pub/data/omni/low_res_omni/')
+    if not http_path.endswith('/'):
+        http_path = http_path + '/'
+
+    sdate = pd.to_datetime(sdate)
+    edate = pd.to_datetime(edate)
+    years = range(sdate.year, edate.year + 1)
+
+    om_dat = []
+    src = local_dir if local_dir else http_path
+    print(f'Loading OMNI2 hourly {sdate.year}-{edate.year} from {src}')
+    for yr in tqdm(years, total=len(years)):
+        fn = f'omni2_{yr}.dat'
+        if local_dir:
+            path = pathlib.Path(local_dir) / fn
+            if not path.is_file():
+                print(f'{path} not found, skipping {yr}')
+                continue
+            om_dat.append(_parse_omni2(path.read_bytes(), cols))
+            continue
+
+        url = urljoin(http_path, fn)
+        try:
+            r = requests.get(url, timeout=_TIMEOUT)
+        except (requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError) as err:
+            raise RuntimeError(
+                f'Could not reach {url} ({type(err).__name__}). If the server '
+                f'is unreachable, pass local_dir= a folder with omni2_YYYY.dat '
+                f'files.') from err
+        if r.status_code == 404:
+            print(f'{url} not found (404), skipping {yr}')
+            continue
+        r.raise_for_status()
+        om_dat.append(_parse_omni2(r.content, cols))
+
+    if not om_dat:
+        return _parse_omni2('', cols)
+    om_dat = pd.concat(om_dat, ignore_index=True)
+    om_dat = om_dat[(om_dat['DateTime'] >= sdate) &
+                    (om_dat['DateTime'] <= edate)]
+
+    return om_dat.reset_index(drop=True)
+
+
+def kyoto_dst_rt(sdate, edate, base_url: str=None):
+    """Kyoto WDC real-time (quick-look) hourly Dst.
+
+    Builds the monthly URLs {base_url}/YYYYMM/dstYYMM.for.request and reads
+    them with :func:`stream_kyoto_dst`. The real-time server only keeps the
+    current and the previous month; other months (403/404) are skipped with
+    a message. The same layout serves provisional Dst, so
+    base_url='https://wdc.kugi.kyoto-u.ac.jp/dst_provisional/' also works.
+
+    Kyoto's 24 values per day are the hours 00-01, ..., 23-24 UT; they are
+    labelled by the start of the hour (00..23), as in OMNI2.
+
+    Parameters
+    ----------
+    sdate, edate : str or datetime
+        Start and end time; rows with sdate <= DateTime <= edate are returned.
+    base_url : str, optional
+        By default mltdm.yaml 'kyoto_rt' or
+        https://wdc.kugi.kyoto-u.ac.jp/dst_realtime/
+
+    Returns
+    -------
+    Pandas dataframe with DateTime and Dst (float, nT); fill (9999), blank
+    and future hours are NaN.
+    """
+    if base_url is None:
+        base_url = mltdm.c_dat.get(
+            'kyoto_rt', 'https://wdc.kugi.kyoto-u.ac.jp/dst_realtime/')
+    if not base_url.endswith('/'):
+        base_url = base_url + '/'
+
+    sdate = pd.to_datetime(sdate)
+    edate = pd.to_datetime(edate)
+    months = pd.period_range(sdate, edate, freq='M')
+
+    l_df = []
+    for p in tqdm(months, total=len(months)):
+        url = urljoin(base_url, f'{p.strftime("%Y%m")}/dst{p.strftime("%y%m")}.for.request')
+        try:
+            df = stream_kyoto_dst(url)
+        except requests.exceptions.HTTPError as err:
+            code = err.response.status_code if err.response is not None else None
+            if code in (403, 404):
+                print(f'{url} not available ({code}), skipping {p}')
+                continue
+            raise
+        except (requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError) as err:
+            raise RuntimeError(f'Could not reach {url} ({type(err).__name__})') from err
+        dst = pd.to_numeric(df['DST'].str.strip(), errors='coerce').astype('float64')
+        l_df.append(pd.DataFrame({'DateTime': df['DateTime'].astype('datetime64[ns]'),
+                                  'Dst': dst.where(dst.abs() < 9999)}))
+
+    if not l_df:
+        return pd.DataFrame({'DateTime': pd.Series(dtype='datetime64[ns]'),
+                             'Dst': pd.Series(dtype='float64')})
+    out = pd.concat(l_df, ignore_index=True)
+    out = out[(out['DateTime'] >= sdate) & (out['DateTime'] <= edate)]
+
+    return out.reset_index(drop=True)
+
+
+def _parse_celestrak_sw(data, col='F10.7_ADJ'):
+    """Parse CelesTrak SW-All.csv (or SW-Last5Years.csv) to daily F10.7.
+
+    Returns
+    -------
+    Pandas dataframe with Date, F107 (the column ``col``) and type
+    (F10.7_DATA_TYPE), observed rows (OBS) only.
+    """
+    if isinstance(data, (bytes, bytearray)):
+        data = data.decode('utf-8', errors='replace')
+    sw = pd.read_csv(StringIO(data), usecols=['DATE', col, 'F10.7_DATA_TYPE'])
+    sw = sw[sw['F10.7_DATA_TYPE'].str.strip() == 'OBS']
+
+    out = pd.DataFrame()
+    out['Date'] = pd.to_datetime(sw['DATE'], format='%Y-%m-%d').astype('datetime64[ns]')
+    out['F107'] = pd.to_numeric(sw[col], errors='coerce').astype('float64')
+    out['type'] = sw['F10.7_DATA_TYPE'].str.strip()
+
+    return out.dropna(subset=['F107']).reset_index(drop=True)
+
+
+def f107_recent(sdate, edate, url: str=None, col: str='F10.7_ADJ'):
+    """Recent daily F10.7 (observed values only) for den_apx.
+
+    The source is CelesTrak's space-weather file, streamed into memory (no
+    file is written). The default column F10.7_ADJ (flux adjusted to 1 AU)
+    is the quantity in OMNI2, on which den_apx was trained; see
+    docs/den_apx_f107_check.md. Interpolated (INT), predicted (PRD) and
+    monthly predicted (PRM) rows are excluded.
+
+    Parameters
+    ----------
+    sdate, edate : str or datetime
+        Rows with sdate <= Date <= edate are returned (dates at 00:00).
+    url : str, optional
+        By default mltdm.yaml 'f107_rt' or
+        https://celestrak.org/SpaceData/SW-All.csv
+    col : str, optional
+        CelesTrak column to return as F107, F10.7_ADJ (default) or F10.7_OBS.
+
+    Returns
+    -------
+    Pandas dataframe with Date, F107 (sfu) and type ('OBS').
+    """
+    if url is None:
+        url = mltdm.c_dat.get('f107_rt', 'https://celestrak.org/SpaceData/SW-All.csv')
+    sdate = pd.to_datetime(sdate)
+    edate = pd.to_datetime(edate)
+
+    print(f'Loading F10.7 from {url}')
+    try:
+        with requests.get(url, stream=True, timeout=_TIMEOUT) as r:
+            r.raise_for_status()
+            # Content-Length is the compressed size if the server compresses
+            size = None if r.headers.get('Content-Encoding') else (
+                int(r.headers.get('Content-Length', 0)) or None)
+            buf = bytearray()
+            with tqdm(total=size, unit='B', unit_scale=True, leave=True) as pbar:
+                for chunk in r.iter_content(64 * 1024):
+                    buf.extend(chunk)
+                    pbar.update(len(chunk))
+    except (requests.exceptions.Timeout,
+            requests.exceptions.ConnectionError) as err:
+        raise RuntimeError(f'Could not reach {url} ({type(err).__name__})') from err
+
+    out = _parse_celestrak_sw(bytes(buf), col=col)
+    out = out[(out['Date'] >= sdate) & (out['Date'] <= edate)]
+
+    return out.reset_index(drop=True)
