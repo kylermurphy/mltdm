@@ -28,8 +28,8 @@ t - tau <= I; the code checks that every driver row used has T <= I.
 ``prelim``: near-real-time driver rows (Kyoto real-time Dst, CelesTrak F10.7)
 are refused unless ``prelim=True``; the output ``prelim`` column flags them.
 
-Plotting methods are added in a later phase; matplotlib/cartopy are not
-imported by this module.
+Plotting methods (``plot_*``) import matplotlib when called; cartopy is
+imported only by :meth:`apx_den.plot_dgeo`.
 """
 from __future__ import annotations
 
@@ -41,6 +41,7 @@ import pandas as pd
 from mltdm.subsol import subsol
 from mltdm.den_apx import apx_feat as af
 from mltdm.den_apx import apx_model as am
+from mltdm.den_apx import _plot as _pl
 
 HORIZONS = am.HORIZONS
 ALT_MIN, ALT_MAX = 100.0, 700.0
@@ -325,7 +326,7 @@ class apx_den:
                 f"the output 'prelim' column then flags those rows.")
         # pass 2: coverage (missing drivers, F10.7 age)
         for tau, idx in groups:
-            miss[idx] = af.check_coverage(t[idx], tau, table, strict=strict, realtime=forecast)
+            miss[idx] = af.check_coverage(t[idx], tau, table, strict=strict)
         pr &= ~miss
         return X, taus, pr, miss
 
@@ -582,3 +583,214 @@ class apx_den:
         ln = self._predict(X, taus, miss, alts=alts)
         out = self._long_profile(t, lat, lon_, alts, ln, taus, pr, extra={"lt": lt_})
         return out.drop(columns="H_eff")
+
+    # ── plots (matplotlib; cartopy only in plot_dgeo) ───────────────────────
+    def plot_dgeo(self, den: pd.DataFrame, ax=None, fig=None, date=None, log: bool = True, **kw):
+        """Geographic map of one time of :meth:`pred_den_geo` output (cartopy).
+
+        Parameters
+        ----------
+        den : DataFrame
+            :meth:`pred_den_geo` output of this object (same grid).
+        ax, fig : matplotlib axes / figure, optional
+            Default ``plt.gca()`` / the figure of ``ax``. An axes that is not a
+            cartopy GeoAxes is replaced by a PlateCarree GeoAxes at the same
+            position (a GeoAxes is used as it is, any projection).
+        date : datetime-like, optional
+            Time to plot (default: the first time in ``den``).
+        log : bool
+            Colour by log10(density) (default) or density.
+        **kw
+            Passed to ``pcolormesh``.
+
+        Coastlines, labelled gridlines, the night side (``Nightshade``) and
+        the subsolar meridian (dashed, from ``sbslon``) are drawn; cartopy may
+        download Natural Earth coastlines on first draw.
+
+        Returns
+        -------
+        QuadMesh (the mappable).
+        """
+        import cartopy.crs as ccrs
+        from cartopy.feature.nightshade import Nightshade
+        from cartopy.mpl.geoaxes import GeoAxes
+
+        ax, fig = _pl.axes_fig(ax, fig)
+        rows, d = _pl.select_time(den, date)
+        z = _pl.grid_values(rows, self.geoLat_msh.shape, log, "plot_dgeo")
+        if not isinstance(ax, GeoAxes):
+            ax = _pl.replace_axes(ax, fig, projection=ccrs.PlateCarree())
+        pc = ccrs.PlateCarree()
+        im = ax.pcolormesh(self.geoLon_msh, self.geoLat_msh, z, transform=pc, **kw)
+        ax.set_global()
+        ax.coastlines()
+        ax.gridlines(draw_labels=True, linewidth=0.5, alpha=0.5)
+        ax.add_feature(Nightshade(d.to_pydatetime(), alpha=0.25))
+        sbs = float(rows["sbslon"].iloc[0]) if "sbslon" in rows else float(subsol(d.to_datetime64())[1])
+        ax.plot([sbs, sbs], [-90, 90], ls="--", lw=2.5, color="#3fd7f3", transform=pc,
+                zorder=max(c.zorder for c in ax.get_children()) + 1)
+        alt = float(rows["alt"].iloc[0])
+        ax.set_title(f"Density at {alt:g} km: {_pl.date_txt(d)} ({_pl.horizon_txt(rows)})"
+                     f"{_pl.prelim_txt(rows)}")
+        fig.colorbar(im, ax=ax, label=_pl.cbar_label(log), shrink=0.8)
+        return im
+
+    def plot_dpolar(self, den: pd.DataFrame, ax=None, fig=None, date=None,
+                    theta_offset: float = -0.5 * np.pi, log: bool = True, **kw):
+        """Polar map in solar local time of one time of :meth:`pred_den_lt` output.
+
+        As den_fx ``plot_dpolar``: theta = solar local time (``lt*2*pi/24``),
+        with the default ``theta_offset`` LT 00 at the bottom, 06 right, 12 top
+        and 18 left (counter-clockwise); radius = latitude, the pole at the
+        centre (North: 90 -> 0; South: -90 -> 0, same LT layout). The
+        hemisphere is taken from the latitudes in ``den``. A non-polar ``ax``
+        is replaced by a polar axes at the same position.
+
+        Parameters as :meth:`plot_dgeo`; ``**kw`` go to ``pcolormesh``.
+
+        Returns
+        -------
+        QuadMesh (the mappable).
+        """
+        ax, fig = _pl.axes_fig(ax, fig)
+        rows, d = _pl.select_time(den, date)
+        shape = self.satlt_mesh_N.shape
+        z = _pl.grid_values(rows, shape, log, "plot_dpolar")
+        north = bool(np.nanmean(rows["lat"].to_numpy(float)) >= 0)
+        if ax.name != "polar":
+            ax = _pl.replace_axes(ax, fig, projection="polar")
+        r = self.satlt_mesh_N if north else self.satlt_mesh_S
+        im = ax.pcolormesh(self.thtMesh, r, z, **kw)
+        if north:
+            ax.set_rlim(bottom=90, top=0)
+        else:
+            ax.set_rlim(bottom=-90, top=0)
+        ax.set_theta_offset(theta_offset)
+        ax.set_xticks(np.radians([0, 90, 180, 270]))
+        ax.set_xticklabels(["00", "06", "12", "18"])
+        ax.set_rticks([80, 60, 40, 20] if north else [-80, -60, -40, -20])
+        ax.set_rlabel_position(315.0)                 # radial labels along LT 21 (night side)
+        ax.tick_params(axis="y", labelsize="small")
+        ax.grid(True, alpha=0.4)
+        alt = float(rows["alt"].iloc[0])
+        hemi = "North" if north else "South"
+        ax.set_title(f"{hemi}, {alt:g} km, solar LT: {_pl.date_txt(d)} ({_pl.horizon_txt(rows)})"
+                     f"{_pl.prelim_txt(rows)}")
+        fig.colorbar(im, ax=ax, label=_pl.cbar_label(log), pad=0.1)
+        return im
+
+    def plot_profile(self, prof: pd.DataFrame, ax=None, fig=None, show_heff: bool = True, **kw):
+        """Density profiles of :meth:`pred_den_profile` output.
+
+        One line per (DateTime, lat, lon) point: density (log x axis) against
+        altitude; a legend is drawn for 2..10 points. With ``show_heff`` a
+        second panel (appended to the right of ``ax``, sharing the altitude
+        axis) shows ``H_eff`` (km). ``**kw`` go to the density lines (``plot``).
+
+        Returns
+        -------
+        (ax_den, ax_heff) : tuple of Axes; ``ax_heff`` is None when ``show_heff=False``.
+        """
+        ax, fig = _pl.axes_fig(ax, fig)
+        if len(prof) == 0:
+            raise ValueError("empty DataFrame: nothing to plot")
+        keys = ["DateTime", "lat", "lon"]
+        groups = list(prof.groupby(keys, sort=False))
+        axh = None
+        if show_heff:
+            from mpl_toolkits.axes_grid1 import make_axes_locatable
+            axh = make_axes_locatable(ax).append_axes("right", size="45%", pad=0.15, sharey=ax)
+        for (t, la, lo), g in groups:
+            lab = f"{_pl.date_txt(t)}, {la:.1f}°, {lo:.1f}°"
+            ln, = ax.plot(g["den"].to_numpy(float), g["alt"].to_numpy(float), label=lab, **kw)
+            if axh is not None and "H_eff" in g:
+                axh.plot(g["H_eff"].to_numpy(float), g["alt"].to_numpy(float),
+                         color=ln.get_color(), ls=ln.get_linestyle())
+        ax.set_xscale("log")
+        ax.set_xlabel(_pl.LIN_LABEL)
+        ax.set_ylabel("altitude [km]")
+        ax.grid(True, which="both", alpha=0.3)
+        if 1 < len(groups) <= 10:
+            ax.legend(fontsize="small")
+        if axh is not None:
+            axh.set_xlabel("H_eff [km]")
+            axh.tick_params(labelleft=False)
+            axh.grid(True, alpha=0.3)
+        times = pd.DatetimeIndex(prof["DateTime"])
+        tt = _pl.date_txt(times.min()) if times.min() == times.max() else \
+            f"{_pl.date_txt(times.min())} .. {_pl.date_txt(times.max())}"
+        ax.set_title(f"Density profile: {tt} ({_pl.horizon_txt(prof)}){_pl.prelim_txt(prof)}",
+                     loc="left")
+        return ax, axh
+
+    def plot_altlat(self, sl: pd.DataFrame, ax=None, fig=None, log: bool = True, date=None,
+                    contours: bool = True, **kw):
+        """Altitude-latitude slice of one time of :meth:`pred_den_altlat` output.
+
+        ``pcolormesh`` of latitude (x) by altitude (y); with ``contours`` and
+        ``log``, labelled log10-density contours (integer and half levels) are
+        overlaid. ``**kw`` go to ``pcolormesh``.
+
+        Returns
+        -------
+        QuadMesh (the mappable).
+        """
+        ax, fig = _pl.axes_fig(ax, fig)
+        rows, d = _pl.select_time(sl, date)
+        lats = pd.unique(rows["lat"].to_numpy(float))
+        alts = pd.unique(rows["alt"].to_numpy(float))
+        z = _pl.grid_values(rows, (len(lats), len(alts)), log, "plot_altlat").T
+        im = ax.pcolormesh(lats, alts, z, **kw)
+        if contours and log and np.isfinite(z).any() and min(z.shape) > 1:
+            lo, hi = np.nanmin(z), np.nanmax(z)
+            lev = np.arange(np.ceil(2 * lo) / 2, hi, 0.5)
+            if len(lev):
+                cs = ax.contour(lats, alts, z, levels=lev, colors="k", linewidths=0.6, alpha=0.6)
+                ax.clabel(cs, fmt="%g", fontsize=7)
+        ax.set_xlabel("latitude [°]")
+        ax.set_ylabel("altitude [km]")
+        lon = float(rows["lon"].iloc[0])
+        lt = float(rows["lt"].iloc[0]) if "lt" in rows else float(_solar_lt(pd.DatetimeIndex([d]), lon)[0])
+        ax.set_title(f"LT {lt:.1f} h, lon {lon:.1f}°: {_pl.date_txt(d)} "
+                     f"({_pl.horizon_txt(rows)}){_pl.prelim_txt(rows)}")
+        fig.colorbar(im, ax=ax, label=_pl.cbar_label(log))
+        return im
+
+    def plot_dorbit(self, orb: pd.DataFrame, ax=None, fig=None, obs_col=None, **kw):
+        """Density time series of :meth:`pred_den_orb` output (log y axis).
+
+        ``obs_col``: name of a column of ``orb`` with observed density
+        (kg m^-3) drawn for comparison. Rows that used near-real-time
+        (prelim) drivers are shaded. ``**kw`` go to the model line (``plot``).
+
+        Returns
+        -------
+        Line2D of the model density.
+        """
+        ax, fig = _pl.axes_fig(ax, fig)
+        if len(orb) == 0:
+            raise ValueError("empty DataFrame: nothing to plot")
+        t = pd.DatetimeIndex(orb["DateTime"])
+        if obs_col is not None:
+            if obs_col not in orb:
+                raise KeyError(f"obs_col {obs_col!r} not in orb")
+            ax.plot(t, orb[obs_col].to_numpy(float), color="0.4", lw=1.0, label=str(obs_col))
+        kw.setdefault("label", "den_apx")
+        line, = ax.plot(t, orb["den"].to_numpy(float), **kw)
+        if "prelim" in orb:
+            for i, (a, b) in enumerate(_pl.runs(orb["prelim"].to_numpy(bool))):
+                ax.axvspan(t[a], t[b], color="orange", alpha=0.2, lw=0,
+                           label="prelim drivers" if i == 0 else None)
+        ax.set_yscale("log")
+        ax.set_ylabel(_pl.LIN_LABEL)
+        ax.set_xlabel("time (UTC)")
+        ax.grid(True, which="both", alpha=0.3)
+        if obs_col is not None or ("prelim" in orb and orb["prelim"].any()):
+            ax.legend(fontsize="small")
+        import matplotlib.dates as mdates
+        loc = mdates.AutoDateLocator()
+        ax.xaxis.set_major_locator(loc)
+        ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(loc))
+        ax.set_title(f"Density along orbit: {_pl.date_txt(t.min())} .. {_pl.date_txt(t.max())} "
+                     f"({_pl.horizon_txt(orb)}){_pl.prelim_txt(orb)}")
+        return line

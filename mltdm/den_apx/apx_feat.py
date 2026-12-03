@@ -407,11 +407,12 @@ def check_coverage(times, horizon_h, table: pd.DataFrame, strict: bool = True,
     F10.7 value at the issue time ``t - horizon_h`` is ``t - horizon_h -
     f107_T``. If it exceeds ``max_f107_age`` (default 72 h):
 
-    * in real-time situations (the driver row is prelim, or ``realtime=True``
-      as in forecast mode with an issue time) -> ``ValueError`` (a warning if
+    * in real-time situations (the driver row used is prelim, in any mode,
+      or ``realtime=True`` given explicitly) -> ``ValueError`` (a warning if
       ``strict=False``);
-    * for historical archive rows -> a warning only (training saw OMNI2's own
-      F10.7 gaps, the longest 5 days, 2004-12-16 .. 20).
+    * for archive (non-prelim) rows -> a warning only, also for historical
+      forecasts from an issue time (training saw OMNI2's own F10.7 gaps, the
+      longest 5 days, 2004-12-16 .. 20).
 
     Stale-F10.7 rows are not marked missing: their features are what REF
     would compute.
@@ -424,7 +425,8 @@ def check_coverage(times, horizon_h, table: pd.DataFrame, strict: bool = True,
     max_f107_age : str or None
         F10.7 age limit; None disables the check.
     realtime : bool
-        Treat every row as real-time for the F10.7 age check (forecast mode).
+        Treat every row as real-time for the F10.7 age check (explicit use
+        only; :class:`apx_den` does not set it, the prelim flag decides).
 
     Returns
     -------
@@ -462,7 +464,7 @@ def _check_f107_age(t, horizon_h, table, strict, max_staleness, max_f107_age, re
     hist = old & ~rt
     amax = age[old].max()
     if rt.any():
-        why = "forecast mode" if realtime else "near-real-time (prelim) driver rows"
+        why = "realtime=True" if realtime else "near-real-time (prelim) driver rows"
         msg = (f"F10.7 is stale for {int(rt.sum())} of {len(t)} target times at horizon "
                f"{horizon_h:g} h ({why}; target times {_ranges_txt(t[rt])}): the latest F10.7 "
                f"value is up to {amax} old at the issue time (limit {max_f107_age}). The F10.7 "

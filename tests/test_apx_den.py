@@ -398,7 +398,10 @@ def test_stalled_f107_api(tmp_path):
     with pytest.warns(UserWarning, match="F10.7 is stale"):
         r = mm.pred_den(bad, 0, 0, 400, prelim=True, strict=False)
     assert np.isfinite(r["den"]).all()
-    # forecast mode: archive rows, but real-time situation -> stale F10.7 raises too
+    # forecast mode with prelim driver rows: stale F10.7 raises as well
+    with pytest.raises(ValueError, match="near-real-time"):
+        mm.pred_den(bad + 6 * H, 0, 0, 400, issue_time=bad, prelim=True)
+    # archive rows (historical hindcast): forecast mode only warns
     rf2 = rf.assign(src="omni2")
     rd2 = rd.assign(src="omni2")
     drv2 = af.drivers_from_raw(rd2, rf2)
@@ -407,5 +410,6 @@ def test_stalled_f107_api(tmp_path):
     m2 = ad.apx_den(n_lat=3, n_lon=4, n_lt=4, device="cpu", update=False, feat_path=p2)
     with pytest.warns(UserWarning, match="historical"):
         m2.pred_den(bad, 0, 0, 400)
-    with pytest.raises(ValueError, match="forecast mode"):
-        m2.pred_den(bad + 6 * H, 0, 0, 400, issue_time=bad)
+    with pytest.warns(UserWarning, match="historical"):
+        r2 = m2.pred_den(bad + 6 * H, 0, 0, 400, issue_time=bad)
+    assert np.isfinite(r2["den"]).all() and not r2["prelim"].any()

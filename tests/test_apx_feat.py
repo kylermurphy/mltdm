@@ -257,7 +257,7 @@ def test_f107_archive_gap_warns_only():
     with pytest.warns(UserWarning, match="historical"):
         m = af.check_coverage(t, 0, drv)                     # strict, but archive rows: no raise
     assert not m.any()
-    with pytest.raises(ValueError, match="forecast mode"):
+    with pytest.raises(ValueError, match="realtime=True"):     # explicit real-time request
         af.check_coverage(t, 0, drv, realtime=True)
     with _w.catch_warnings():
         _w.simplefilter("error")
