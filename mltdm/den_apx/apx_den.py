@@ -1,0 +1,584 @@
+# -*- coding: utf-8 -*-
+"""User API of the den_apx (OH_sur) density model: class :class:`apx_den`.
+
+Mirrors :class:`mltdm.den_fx.fx_den.fx_den` (grids, long DataFrames, a
+den_fx-compatible ``"<alt> km den"`` column on map grids), with any altitude
+100-700 km, forecast horizons 0-48 h and an issue-time forecast mode.
+
+Conventions
+-----------
+* times: naive UTC ``datetime64[ns]`` (tz-aware input is converted with a warning);
+* latitude -90..90 deg; longitude -180..180 or 0..360 deg, normalised to
+  -180..180 (outputs carry the normalised longitude);
+* altitude in km, 100..700 (``ValueError`` outside);
+* density ``den`` in kg m^-3 and ``ln_den`` = ln(den), float64;
+* local time ``lt`` is the **solar** (mean) local time UT + lon/15, as used
+  by the model, not MLT.
+
+Drivers and horizons
+--------------------
+``horizon`` mode (``issue_time=None``): every row uses the model of the fixed
+trained horizon tau = ``horizon`` and the drivers known at t - tau.
+
+Forecast mode (``issue_time=I``): per row the lead is L = t - I (hours) and
+tau = :meth:`apx_den.horizon_for` (L), the smallest trained horizon >= L
+(never smaller: that would read drivers after I). Drivers are read at
+t - tau <= I; the code checks that every driver row used has T <= I.
+
+``prelim``: near-real-time driver rows (Kyoto real-time Dst, CelesTrak F10.7)
+are refused unless ``prelim=True``; the output ``prelim`` column flags them.
+
+Plotting methods are added in a later phase; matplotlib/cartopy are not
+imported by this module.
+"""
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pandas as pd
+
+from mltdm.subsol import subsol
+from mltdm.den_apx import apx_feat as af
+from mltdm.den_apx import apx_model as am
+
+HORIZONS = am.HORIZONS
+ALT_MIN, ALT_MAX = 100.0, 700.0
+MAX_LEAD_H = max(HORIZONS)
+_NS_PER_H = 3_600_000_000_000
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Input handling
+# ─────────────────────────────────────────────────────────────────────────────
+def _to_naive_utc(time, name="time") -> pd.DatetimeIndex:
+    """Datetimes (scalar or array; str, Timestamp, datetime, np.datetime64) -> naive UTC index.
+
+    tz-aware values are converted to UTC with a warning; a mix of zones (or of
+    naive and aware values) is converted with a warning, naive values being UTC.
+    """
+    if isinstance(time, (pd.Series, pd.Index)):
+        vals = time
+    elif np.ndim(time) == 0:
+        vals = [time]
+    else:
+        vals = time if isinstance(time, np.ndarray) else list(time)
+    try:
+        t = pd.DatetimeIndex(pd.to_datetime(vals))
+    except (ValueError, TypeError) as err:
+        try:
+            t = pd.DatetimeIndex(pd.to_datetime(vals, utc=True))
+        except (ValueError, TypeError):
+            raise ValueError(f"{name}: could not convert to datetimes ({err})") from None
+        warnings.warn(f"{name}: mixed time zones (or naive and tz-aware values); converted "
+                      "to naive UTC, naive values taken as UTC", stacklevel=3)
+        return t.tz_convert("UTC").tz_localize(None).astype("datetime64[ns]")
+    if t.tz is not None:
+        warnings.warn(f"{name}: tz-aware times converted to naive UTC", stacklevel=3)
+        t = t.tz_convert("UTC").tz_localize(None)
+    if t.hasnans:
+        raise ValueError(f"{name}: missing (NaT) times")
+    return t.astype("datetime64[ns]")
+
+
+def _check_lat(lat) -> np.ndarray:
+    lat = np.asarray(lat, dtype=float)
+    if not np.all(np.isfinite(lat)) or np.any(np.abs(lat) > 90):
+        raise ValueError("latitude must be finite and within -90..90 degrees")
+    return lat
+
+
+def _norm_lon(lon) -> np.ndarray:
+    """-180..180 or 0..360 -> -180..180 (180 < lon <= 360 maps to lon - 360)."""
+    lon = np.asarray(lon, dtype=float)
+    if not np.all(np.isfinite(lon)):
+        raise ValueError("longitude must be finite")
+    return af._norm_lon(lon)
+
+
+def _wrap_lon(lon) -> np.ndarray:
+    """Any longitude -> [-180, 180)."""
+    return (np.asarray(lon, dtype=float) + 180.0) % 360.0 - 180.0
+
+
+def _check_alt(alt, name="alt") -> np.ndarray:
+    alt = np.asarray(alt, dtype=float)
+    if not np.all(np.isfinite(alt)) or np.any(alt < ALT_MIN) or np.any(alt > ALT_MAX):
+        raise ValueError(f"{name} must be within {ALT_MIN:g}..{ALT_MAX:g} km "
+                         f"(got {np.nanmin(alt):g}..{np.nanmax(alt):g})")
+    return alt
+
+
+def _check_alts(alts) -> np.ndarray:
+    a = _check_alt(np.atleast_1d(alts), "alts")
+    if a.ndim != 1:
+        raise ValueError("alts must be one-dimensional")
+    if len(a) > 1:
+        d = np.diff(a)
+        if not (np.all(d > 0) or np.all(d < 0)):
+            raise ValueError("alts must be strictly monotonic")
+    return a
+
+
+def _ut_hours(t: pd.DatetimeIndex) -> np.ndarray:
+    return (t.hour + t.minute / 60 + t.second / 3600 + t.microsecond / 3.6e9).to_numpy(float)
+
+
+def _solar_lt(t: pd.DatetimeIndex, lon) -> np.ndarray:
+    """Mean solar local time (h) = UT + lon/15, as in the model features."""
+    return (_ut_hours(t) + np.asarray(lon, float) / 15.0) % 24.0
+
+
+def _lon_from_lt(t: pd.DatetimeIndex, lt) -> np.ndarray:
+    """Longitude (-180..180) where the solar local time is ``lt`` at UT ``t``."""
+    return _wrap_lon(15.0 * (np.asarray(lt, float) - _ut_hours(t)))
+
+
+def horizon_for(lead_h) -> int:
+    """Smallest trained horizon tau >= ``lead_h`` (hours); ValueError if lead < 0 or > 48 h."""
+    L = float(lead_h)
+    if not np.isfinite(L) or L < 0 or L > MAX_LEAD_H:
+        raise ValueError(f"lead time {lead_h!r} h outside 0..{MAX_LEAD_H} h (trained horizons "
+                         f"{HORIZONS})")
+    return int(next(h for h in HORIZONS if h >= L))
+
+
+def _horizons_for_ns(lead_ns: np.ndarray) -> np.ndarray:
+    """Vectorised :func:`horizon_for` on exact integer leads (ns)."""
+    lead_ns = np.asarray(lead_ns, dtype=np.int64)
+    bad = (lead_ns < 0) | (lead_ns > MAX_LEAD_H * _NS_PER_H)
+    if bad.any():
+        lh = lead_ns[bad] / _NS_PER_H
+        raise ValueError(f"{int(bad.sum())} target time(s) have a lead time outside 0..{MAX_LEAD_H} h "
+                         f"from the issue time (leads {lh.min():g} .. {lh.max():g} h); no trained "
+                         f"horizon may be used (rule: smallest trained horizon >= lead)")
+    edges = np.asarray(HORIZONS, dtype=np.int64) * _NS_PER_H
+    return np.asarray(HORIZONS)[np.searchsorted(edges, lead_ns, side="left")]
+
+
+def _causal_table(table: pd.DataFrame, issue: pd.Timestamp) -> pd.DataFrame:
+    """Driver rows available at or before the issue time."""
+    return table.loc[table.index <= issue]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# The model class
+# ─────────────────────────────────────────────────────────────────────────────
+class apx_den:
+    """The OH_sur thermospheric density model (den_apx).
+
+    Parameters
+    ----------
+    n_lat : int
+        Geographic grid: ``2*n_lat`` latitudes -89..89; polar grid: ``n_lat``
+        rings (radii 0.999..0.001, lat = arccos(radius)), as fx_den.
+    n_lon : int
+        Geographic grid longitudes -179..179.
+    n_lt : int
+        Polar grid solar-local-time sectors, ``linspace(0, 24, n_lt, endpoint=False)``.
+    alt : float
+        Default map altitude (km) for :meth:`pred_den_geo` / :meth:`pred_den_lt`.
+    alts : array-like, optional
+        Default profile altitude grid (km); 100..700 every 10 km.
+    device : {"auto", "cpu", "cuda"}
+        XGBoost device, passed to :func:`apx_model.load_horizon`.
+    feat_path : path, optional
+        Driver store (default ``data_dir/apx_feat.hdf``), passed to :func:`apx_feat.load_feat`.
+    update : bool
+        Let :func:`apx_feat.load_feat` update the store when a request goes
+        beyond its coverage (network). False: use the store as it is.
+
+    Models are loaded lazily, once per horizon.
+    """
+
+    HORIZONS = HORIZONS
+
+    def __init__(self, n_lat: int = 30, n_lon: int = 24, n_lt: int = 24, alt: float = 400.,
+                 alts=None, device: str = "auto", feat_path=None, update: bool = True):
+        self.n_lat = int(n_lat)
+        self.n_lon = int(n_lon)
+        self.n_lt = int(n_lt)
+        self.alt = float(_check_alt(alt))
+        self.alts = _check_alts(np.arange(100.0, 701.0, 10.0) if alts is None else alts)
+        self.device = device
+        self.feat_path = feat_path
+        self.update = update
+        self.models = {}
+        self.feat = None            # cached driver table
+        self._feat_span = None      # (lo, hi) of the load_feat request it answers
+        self.feat_report = None
+        self.north = True
+        self.setup_grid()
+
+    # ── grids (as fx_den) ───────────────────────────────────────────────────
+    def setup_grid(self):
+        """Polar (rings x solar LT) and geographic (lat x lon) grids, as in fx_den."""
+        self.radii = np.linspace(0.999, 0.001, self.n_lat)
+        self.satLat_N1 = np.degrees(np.arccos(self.radii))       # 1-D ring latitudes
+        self.lt = np.linspace(0, 24, self.n_lt, endpoint=False)
+        self.theta = self.lt * 2 * np.pi / 24
+        self.radMesh, self.thtMesh = np.meshgrid(self.radii, self.theta, indexing="ij")
+        self.satlt_mesh_N, self.LT_mesh = np.meshgrid(self.satLat_N1, self.lt, indexing="ij")
+        self.satlt_mesh_S = -self.satlt_mesh_N
+        self.satLat_N = self.satlt_mesh_N.flatten()
+        self.satLat_S = self.satlt_mesh_S.flatten()
+        self.satLT = self.LT_mesh.flatten()
+
+        self.geoLat = np.linspace(-89., 89., self.n_lat * 2)
+        self.geoLon = np.linspace(-179., 179., self.n_lon)
+        self.geoLat_msh, self.geoLon_msh = np.meshgrid(self.geoLat, self.geoLon, indexing="ij")
+
+    # ── horizons and models ─────────────────────────────────────────────────
+    def horizon_for(self, lead_h) -> int:
+        """Smallest trained horizon tau >= ``lead_h`` (h). ValueError if ``lead_h`` < 0 or > 48."""
+        return horizon_for(lead_h)
+
+    def _model(self, tau) -> am.ApxHorizon:
+        tau = int(tau)
+        if tau not in self.models:
+            self.models[tau] = am.load_horizon(tau, device=self.device)
+        return self.models[tau]
+
+    # ── drivers ─────────────────────────────────────────────────────────────
+    def _drivers(self, lo: pd.Timestamp, hi: pd.Timestamp) -> pd.DataFrame:
+        """Driver rows with availability T in [lo, hi] (at least), cached on ``self.feat``.
+
+        The cached table is reused while it covers the requested T span;
+        otherwise the union of both spans is loaded with :func:`apx_feat.load_feat`,
+        which reads T in [lo - 50 h, hi] (the extra 50 h are kept for reuse).
+        """
+        if self.feat is not None and self._feat_span[0] <= lo and self._feat_span[1] >= hi:
+            return self.feat
+        if self.feat is not None:          # widen to the union, so alternating requests don't reload
+            lo, hi = min(lo, self._feat_span[0]), max(hi, self._feat_span[1])
+        back = pd.Timedelta(hours=MAX_LEAD_H) + pd.Timedelta(af.SETTINGS.max_staleness)
+        tab, rep = af.load_feat(lo, hi, update=self.update, path=self.feat_path)
+        self.feat, self._feat_span, self.feat_report = tab, (lo - back, hi), rep
+        return tab
+
+    def _features(self, t: pd.DatetimeIndex, lat, lon, horizon=0, issue_time=None,
+                  prelim=False, strict=True):
+        """Feature matrix and metadata for target rows.
+
+        Returns
+        -------
+        X : DataFrame (n, 31) float32 (rows aligned to ``t``)
+        taus : ndarray of int (n,) horizon used per row
+        pr : ndarray of bool (n,) driver row is near-real-time
+        miss : ndarray of bool (n,) no drivers (only with ``strict=False``)
+        """
+        n = len(t)
+        forecast = issue_time is not None
+        if forecast:
+            if horizon not in (0, None):
+                raise ValueError("give either horizon or issue_time, not both")
+            iss = _to_naive_utc(issue_time, "issue_time")
+            if len(iss) != 1:
+                raise ValueError("issue_time must be a single time")
+            issue = iss[0]
+            lead_ns = (t.to_numpy() - issue.to_datetime64()).astype("timedelta64[ns]").astype(np.int64)
+            taus = _horizons_for_ns(lead_ns)
+        else:
+            try:
+                tau = am._check_horizon(horizon)
+            except ValueError:
+                raise ValueError(f"no trained model for horizon {horizon!r} h (trained: {HORIZONS}). "
+                                 f"Use horizon_for(lead_h) to pick one, or give issue_time for "
+                                 f"forecast mode.") from None
+            taus = np.full(n, tau)
+            issue = None
+
+        X = pd.DataFrame(np.full((n, len(af.FEATURE_COLUMNS)), np.nan, np.float32),
+                         columns=list(af.FEATURE_COLUMNS))
+        pr = np.zeros(n, bool)
+        miss = np.zeros(n, bool)
+        if n == 0:
+            return X, taus, pr, miss
+        tiss = t - pd.to_timedelta(taus, unit="h")
+        hi = issue if forecast else tiss.max()
+        table = self._drivers(tiss.min() - pd.Timedelta(af.SETTINGS.max_staleness), hi)
+        if forecast:
+            table = _causal_table(table, issue)
+
+        groups = [(tau, np.flatnonzero(taus == tau)) for tau in np.unique(taus)]
+        # pass 1: features, prelim flags, causality assertion
+        for tau, idx in groups:
+            tg = t[idx]
+            Xg, pg = af.features_for(tg, lat[idx], lon[idx], tau, table, return_prelim=True)
+            if forecast:
+                used = af.features_at(tg, pd.DataFrame({"_T": table.index}, index=table.index),
+                                      tau)["_T"]
+                used = pd.DatetimeIndex(used)
+                if (used[~used.isna()] > issue).any():
+                    raise AssertionError(f"causality violated: drivers after the issue time {issue} "
+                                         f"used at horizon {tau} h")
+            X.iloc[idx] = Xg.to_numpy()
+            pr[idx] = pg                       # False where no driver row is used
+        if pr.any() and not prelim:
+            tt = t[pr]
+            span = f"{tt.min()}" if tt.min() == tt.max() else f"{tt.min()} .. {tt.max()}"
+            rep = self.feat_report or {}
+            raise ValueError(
+                f"{len(tt)} target time(s) ({span}) need near-real-time (preliminary) drivers "
+                f"(Kyoto real-time Dst / CelesTrak F10.7; prelim rows from "
+                f"{rep.get('prelim_start')}). Pass prelim=True to allow near-real-time drivers; "
+                f"the output 'prelim' column then flags those rows.")
+        # pass 2: coverage (missing drivers, F10.7 age)
+        for tau, idx in groups:
+            miss[idx] = af.check_coverage(t[idx], tau, table, strict=strict, realtime=forecast)
+        pr &= ~miss
+        return X, taus, pr, miss
+
+    def _predict(self, X, taus, miss, alt=None, alts=None):
+        """ln rho per row at ``alt`` (points, (n,)) or on the grid ``alts`` (profile, (n, m))."""
+        n = len(X)
+        out = np.full(n if alts is None else (n, len(alts)), np.nan)
+        for tau in np.unique(taus):
+            idx = np.flatnonzero((taus == tau) & ~miss)
+            if len(idx) == 0:
+                continue
+            m = self._model(tau)
+            if alts is None:
+                out[idx] = m.predict_points(X.iloc[idx], np.broadcast_to(alt, (n,))[idx])
+            else:
+                out[idx] = m.predict_profile(X.iloc[idx], alts)
+        return out
+
+    def _parts(self, X, taus, miss, alts):
+        n, k = len(X), len(alts)
+        res = {c: np.full((n, k), np.nan) for c in ("surrogate", "f_O", "g")}
+        res.update({c: np.full(n, np.nan) for c in ("delta_O", "delta_H")})
+        for tau in np.unique(taus):
+            idx = np.flatnonzero((taus == tau) & ~miss)
+            if len(idx):
+                p = self._model(tau).parts(X.iloc[idx], alts, grid=True)
+                for c in res:
+                    res[c][idx] = p[c]
+        return res
+
+    @staticmethod
+    def _broadcast(t, *arrs):
+        """Broadcast a time index and 1-D/scalar arrays to a common length."""
+        arrs = [np.atleast_1d(np.asarray(a, float)) for a in arrs]
+        shapes = [(len(t),)] + [a.shape for a in arrs]
+        if any(len(s) != 1 for s in shapes):
+            raise ValueError("inputs must be scalars or one-dimensional")
+        try:
+            (n,) = np.broadcast_shapes(*shapes)
+        except ValueError:
+            raise ValueError(f"inputs of incompatible lengths {[s[0] for s in shapes]}") from None
+        tt = t if len(t) == n else pd.DatetimeIndex(np.repeat(t.to_numpy(), n))
+        return (tt, *[np.broadcast_to(a, (n,)).copy() for a in arrs])
+
+    @staticmethod
+    def _out(t, lat, lon, alt, ln, taus, pr, extra=None):
+        d = {"DateTime": pd.DatetimeIndex(t).astype("datetime64[ns]"),
+             "lat": np.asarray(lat, float), "lon": np.asarray(lon, float)}
+        if extra:
+            d.update(extra)
+        ln = np.asarray(ln, float)
+        d.update({"alt": np.asarray(alt, float), "den": np.exp(ln), "ln_den": ln,
+                  "horizon_h": np.asarray(taus, int), "prelim": np.asarray(pr, bool)})
+        return pd.DataFrame(d)
+
+    @staticmethod
+    def _times(sdate, edate, freq):
+        s = _to_naive_utc(sdate, "sdate")
+        if edate is None:
+            return s
+        e = _to_naive_utc(edate, "edate")
+        return pd.date_range(s[0], e[0], freq=freq).astype("datetime64[ns]")
+
+    # ── points ──────────────────────────────────────────────────────────────
+    def pred_den(self, time, lat, lon, alt, horizon=0, issue_time=None, prelim: bool = False,
+                 strict: bool = True) -> pd.DataFrame:
+        """Density at points (vectorised; scalars broadcast).
+
+        Parameters
+        ----------
+        time : datetime-like or array
+            Target times (naive UTC; tz-aware converted with a warning).
+        lat, lon, alt : float or array
+            Latitude (deg), longitude (deg, -180..180 or 0..360), altitude (km, 100..700).
+        horizon : int
+            Trained horizon (h) in horizon mode: drivers known at t - horizon.
+        issue_time : datetime-like, optional
+            Forecast mode: per row tau = horizon_for(t - issue_time); drivers <= issue_time.
+        prelim : bool
+            Allow near-real-time drivers (else ValueError if any is needed).
+        strict : bool
+            False: rows without drivers get NaN density (with a warning) instead of an error.
+
+        Returns
+        -------
+        DataFrame: DateTime, lat, lon, alt, den (kg m^-3), ln_den, horizon_h, prelim
+        """
+        t = _to_naive_utc(time)
+        t, lat, lon, alt = self._broadcast(t, lat, lon, alt)
+        lat, lon, alt = _check_lat(lat), _norm_lon(lon), _check_alt(alt)
+        X, taus, pr, miss = self._features(t, lat, lon, horizon, issue_time, prelim, strict)
+        ln = self._predict(X, taus, miss, alt=alt)
+        return self._out(t, lat, lon, alt, ln, taus, pr)
+
+    def pred_den_orb(self, spos: pd.DataFrame, horizon=0, issue_time=None, prelim: bool = False,
+                     strict: bool = True) -> pd.DataFrame:
+        """Density along an orbit.
+
+        ``spos`` holds ``DateTime``, ``lat``, ``lon`` (deg) and ``alt`` (km).
+        Returns a copy of ``spos`` (index kept, input not modified) with
+        columns ``den``, ``ln_den``, ``horizon_h`` and ``prelim`` added.
+        """
+        need = ["DateTime", "lat", "lon", "alt"]
+        miss_cols = [c for c in need if c not in spos.columns]
+        if miss_cols:
+            raise KeyError(f"spos is missing column(s) {miss_cols}; needs {need}")
+        r = self.pred_den(spos["DateTime"], spos["lat"].to_numpy(), spos["lon"].to_numpy(),
+                          spos["alt"].to_numpy(), horizon=horizon, issue_time=issue_time,
+                          prelim=prelim, strict=strict)
+        out = spos.copy()
+        for c in ("den", "ln_den", "horizon_h", "prelim"):
+            out[c] = r[c].to_numpy()
+        return out
+
+    # ── maps ────────────────────────────────────────────────────────────────
+    def pred_den_geo(self, sdate, edate=None, alt=None, freq="1h", horizon=0, issue_time=None,
+                     prelim: bool = False, strict: bool = True) -> pd.DataFrame:
+        """Geographic maps at one altitude.
+
+        Times: ``[sdate]`` or ``date_range(sdate, edate, freq)``. Per time the
+        rows follow the (2*n_lat, n_lon) lat x lon mesh (``indexing="ij"``,
+        latitude-major), so ``den.reshape(2*n_lat, n_lon)`` gives one map.
+
+        Returns a long DataFrame: DateTime, lat, lon, alt, den, ln_den, sbslon
+        (subsolar longitude), horizon_h, prelim and the den_fx-style alias
+        column ``f"{alt:g} km den"`` (= den).
+        """
+        alt = self.alt if alt is None else float(_check_alt(alt))
+        times = self._times(sdate, edate, freq)
+        ng = self.geoLat_msh.size
+        t = pd.DatetimeIndex(np.repeat(times.to_numpy(), ng))
+        lat = np.tile(self.geoLat_msh.ravel(), len(times))
+        lon = np.tile(self.geoLon_msh.ravel(), len(times))
+        X, taus, pr, miss = self._features(t, lat, lon, horizon, issue_time, prelim, strict)
+        ln = self._predict(X, taus, miss, alt=alt)
+        _, sbs = subsol(times.to_numpy())
+        out = self._out(t, lat, lon, np.full(len(t), alt), ln, taus, pr)
+        out.insert(out.columns.get_loc("horizon_h"), "sbslon", np.repeat(np.atleast_1d(sbs), ng))
+        out[f"{alt:g} km den"] = out["den"]
+        return out
+
+    def pred_den_lt(self, sdate, edate=None, alt=None, hemisphere="North", freq="1h", horizon=0,
+                    issue_time=None, prelim: bool = False, strict: bool = True) -> pd.DataFrame:
+        """Polar maps in solar local time at one altitude.
+
+        Grid: ``n_lat`` rings x ``n_lt`` solar-local-time sectors (``self.lt``),
+        northern or southern hemisphere (stored as ``self.north``). Per time
+        the longitude of each sector is 15*(lt - UT_hours), normalised to
+        -180..180; rows follow the (n_lat, n_lt) mesh (ring-major), so
+        ``den.reshape(n_lat, n_lt)`` gives one map.
+
+        Returns a long DataFrame: DateTime, lat, lt, lon, alt, den, ln_den,
+        horizon_h, prelim and the alias column ``f"{alt:g} km den"``.
+        """
+        h = str(hemisphere).upper()
+        if h not in ("NORTH", "SOUTH", "N", "S"):
+            raise ValueError("hemisphere must be 'North' or 'South'")
+        north = h.startswith("N")
+        self.north = north
+        alt = self.alt if alt is None else float(_check_alt(alt))
+        times = self._times(sdate, edate, freq)
+        ng = self.satLT.size
+        t = pd.DatetimeIndex(np.repeat(times.to_numpy(), ng))
+        lat = np.tile(self.satLat_N if north else self.satLat_S, len(times))
+        lt = np.tile(self.satLT, len(times))
+        lon = _lon_from_lt(t, lt)
+        X, taus, pr, miss = self._features(t, lat, lon, horizon, issue_time, prelim, strict)
+        ln = self._predict(X, taus, miss, alt=alt)
+        out = self._out(t, lat, lon, np.full(len(t), alt), ln, taus, pr)
+        out.insert(out.columns.get_loc("lat") + 1, "lt", lt)
+        out[f"{alt:g} km den"] = out["den"]
+        return out
+
+    # ── profiles and slices (profile route) ─────────────────────────────────
+    def pred_den_profile(self, time, lat, lon, alts=None, horizon=0, issue_time=None,
+                         prelim: bool = False, parts: bool = False,
+                         strict: bool = True) -> pd.DataFrame:
+        """Altitude profiles at one or more (time, lat, lon) points (scalars broadcast).
+
+        Rows: point-major, then altitude (``den.reshape(n_points, len(alts))``).
+
+        ``H_eff`` (km) is the effective density scale height -1 / (d ln rho / dh),
+        computed with ``np.gradient`` along the requested altitude grid
+        (second-order differences; one-sided at the ends), so its accuracy
+        follows the grid spacing (10 km default). NaN if ``alts`` has one value.
+
+        Returns
+        -------
+        DataFrame: DateTime, lat, lon, alt, den, ln_den, H_eff, horizon_h, prelim;
+        with ``parts=True`` also surrogate, f_O, delta_O, delta_H, g
+        (ln_den = surrogate + delta_O*f_O + delta_H*g).
+        """
+        alts = self.alts if alts is None else _check_alts(alts)
+        t = _to_naive_utc(time)
+        t, lat, lon = self._broadcast(t, lat, lon)
+        lat, lon = _check_lat(lat), _norm_lon(lon)
+        X, taus, pr, miss = self._features(t, lat, lon, horizon, issue_time, prelim, strict)
+        ln = self._predict(X, taus, miss, alts=alts)
+        return self._long_profile(t, lat, lon, alts, ln, taus, pr,
+                                  self._parts(X, taus, miss, alts) if parts else None)
+
+    def _long_profile(self, t, lat, lon, alts, ln, taus, pr, parts=None, extra=None):
+        n, m = ln.shape
+        if m > 1:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                heff = -1.0 / np.gradient(ln, alts, axis=1)
+        else:
+            heff = np.full((n, m), np.nan)
+        rep = lambda a: np.repeat(np.asarray(a), m)                     # noqa: E731
+        ex = {k: rep(v) for k, v in (extra or {}).items()}
+        out = self._out(rep(t.to_numpy()), rep(lat), rep(lon), np.tile(alts, n), ln.ravel(),
+                        rep(taus), rep(pr), extra=ex)
+        out.insert(out.columns.get_loc("ln_den") + 1, "H_eff", heff.ravel())
+        if parts is not None:
+            for c in ("surrogate", "f_O", "delta_O", "delta_H", "g"):
+                v = parts[c]
+                out[c] = v.ravel() if v.ndim == 2 else rep(v)
+        return out
+
+    def pred_den_altlat(self, time, lon=None, lt=None, lats=None, alts=None, horizon=0,
+                        issue_time=None, prelim: bool = False, strict: bool = True) -> pd.DataFrame:
+        """Altitude-latitude slice at a fixed longitude or a fixed solar local time.
+
+        Give exactly one of ``lon`` (deg) or ``lt`` (solar local time, h; the
+        longitude is 15*(lt - UT_hours) at each time). ``time`` may hold
+        several times. ``lats`` defaults to ``linspace(-89, 89, 2*n_lat)``,
+        ``alts`` to ``self.alts``.
+
+        Rows per time: latitude-major, then altitude, so
+        ``den.reshape(len(lats), len(alts))`` gives one slice
+        (``pcolormesh(lats, alts, Z.T)``).
+
+        Returns a long DataFrame: DateTime, lat, lon, lt, alt, den, ln_den,
+        horizon_h, prelim.
+        """
+        if (lon is None) == (lt is None):
+            raise ValueError("give exactly one of lon or lt")
+        lats = self.geoLat if lats is None else _check_lat(np.atleast_1d(lats))
+        alts = self.alts if alts is None else _check_alts(alts)
+        times = _to_naive_utc(time)
+        t = pd.DatetimeIndex(np.repeat(times.to_numpy(), len(lats)))
+        lat = np.tile(lats, len(times))
+        if lon is not None:
+            if np.ndim(lon) != 0:
+                raise ValueError("lon must be a scalar")
+            lon_ = np.full(len(t), float(_norm_lon(lon)))
+            lt_ = _solar_lt(t, lon_)
+        else:
+            if np.ndim(lt) != 0:
+                raise ValueError("lt must be a scalar")
+            lt_ = np.full(len(t), float(lt) % 24.0)
+            lon_ = _lon_from_lt(t, lt_)
+        X, taus, pr, miss = self._features(t, lat, lon_, horizon, issue_time, prelim, strict)
+        ln = self._predict(X, taus, miss, alts=alts)
+        out = self._long_profile(t, lat, lon_, alts, ln, taus, pr, extra={"lt": lt_})
+        return out.drop(columns="H_eff")

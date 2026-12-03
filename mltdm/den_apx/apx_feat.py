@@ -26,7 +26,8 @@ Store
 ``raw_dst``   hourly ``DateTime`` (start of hour), ``Dst`` (float32), ``src``
 ``raw_f107``  daily ``Date``, ``F107`` (float32, OMNI2 = flux adjusted to 1 AU), ``src``
 ``drivers``   ``T`` (availability time), the 24 :data:`DRIVER_COLUMNS` (float32),
-              ``prelim`` (bool), ``src_dst_last``, ``src_f107_last``
+              ``prelim`` (bool), ``src_dst_last``, ``src_f107_last``, ``f107_T``
+              (availability time of the F10.7 value carried in the row)
 ``meta``      one row, column ``json``: build/update times, versions, settings,
               coverage, last OMNI2 times, counts
 
@@ -80,6 +81,7 @@ class FeatureSettings:
     f107_measure_hour: int = 20         # Penticton daily flux is measured around 20 UT
     f107_latency_h: int = 2
     max_staleness: str = "2h"           # how old a driver row may be before features become NaN
+    max_f107_age: str = "72h"           # F10.7 older than this (at the issue time) is flagged
 
 
 SETTINGS = FeatureSettings()
@@ -362,19 +364,67 @@ def _time_ranges(t: pd.DatetimeIndex, gap="1h") -> list:
     return [(t[a], t[b]) for a, b in zip(starts, ends)]
 
 
+def _ranges_txt(t) -> str:
+    rng = _time_ranges(t)
+    txt = ", ".join(f"{a} .. {b}" if a != b else f"{a}" for a, b in rng[:10])
+    if len(rng) > 10:
+        txt += f", ... ({len(rng)} ranges)"
+    return txt
+
+
+def f107_age(times, horizon_h, table: pd.DataFrame, max_staleness: str = "2h"):
+    """Age of the F10.7 value used for each target time, and whether its row is prelim.
+
+    The age is ``(t - horizon_h) - f107_T``, i.e. measured at the issue time
+    the model sees. Returns ``(age, prelim)``: a ``TimedeltaIndex`` (NaT
+    where no driver row is used) and a bool array; ``(None, None)`` if the
+    table has no ``f107_T`` column (store written before it existed).
+    """
+    if "f107_T" not in table.columns:
+        return None, None
+    t = _naive_utc(times)
+    right = pd.DataFrame({"f107_T": pd.DatetimeIndex(table["f107_T"]).astype("datetime64[ns]"),
+                          "prelim": (table["prelim"].astype("float64") if "prelim" in table.columns
+                                     else np.zeros(len(table)))}, index=table.index)
+    f = features_at(t, right, horizon_h, max_staleness)
+    issue = t - pd.Timedelta(hours=horizon_h)
+    age = pd.TimedeltaIndex(issue.to_numpy() - pd.DatetimeIndex(f["f107_T"]).to_numpy())
+    return age, (f["prelim"].to_numpy() == 1.0)
+
+
 def check_coverage(times, horizon_h, table: pd.DataFrame, strict: bool = True,
-                   max_staleness: str = "2h"):
+                   max_staleness: str = "2h", max_f107_age: str | None = SETTINGS.max_f107_age,
+                   realtime: bool = False):
     """Check that drivers exist for every target time at the given horizon.
 
     A target time is *missing* if no driver row has availability within
     ``max_staleness`` before ``t - horizon_h`` (a Dst gap longer than 2 h, or
     a time beyond the store's coverage), or if no F10.7 value is known yet.
 
+    F10.7 age: the daily F10.7 is carried in every hourly driver row without
+    an age limit (as in REF training), so a stalled F10.7 source would reuse
+    the last value silently. For each target with drivers, the age of that
+    F10.7 value at the issue time ``t - horizon_h`` is ``t - horizon_h -
+    f107_T``. If it exceeds ``max_f107_age`` (default 72 h):
+
+    * in real-time situations (the driver row is prelim, or ``realtime=True``
+      as in forecast mode with an issue time) -> ``ValueError`` (a warning if
+      ``strict=False``);
+    * for historical archive rows -> a warning only (training saw OMNI2's own
+      F10.7 gaps, the longest 5 days, 2004-12-16 .. 20).
+
+    Stale-F10.7 rows are not marked missing: their features are what REF
+    would compute.
+
     Parameters
     ----------
     strict : bool
         True: raise ``ValueError`` listing the missing target-time ranges.
         False: warn and return the mask.
+    max_f107_age : str or None
+        F10.7 age limit; None disables the check.
+    realtime : bool
+        Treat every row as real-time for the F10.7 age check (forecast mode).
 
     Returns
     -------
@@ -383,10 +433,7 @@ def check_coverage(times, horizon_h, table: pd.DataFrame, strict: bool = True,
     t = _naive_utc(times)
     miss = _missing_mask(t, horizon_h, table, max_staleness)
     if miss.any():
-        rng = _time_ranges(t[miss])
-        txt = ", ".join(f"{a} .. {b}" if a != b else f"{a}" for a, b in rng[:10])
-        if len(rng) > 10:
-            txt += f", ... ({len(rng)} ranges)"
+        txt = _ranges_txt(t[miss])
         if len(table):
             cov = f"driver table covers T = {table.index.min()} .. {table.index.max()}"
         else:
@@ -396,7 +443,39 @@ def check_coverage(times, horizon_h, table: pd.DataFrame, strict: bool = True,
         if strict:
             raise ValueError(msg)
         warnings.warn(msg, stacklevel=2)
+    if max_f107_age is not None:
+        _check_f107_age(t, horizon_h, table, strict, max_staleness, max_f107_age, realtime, miss)
     return miss
+
+
+def _check_f107_age(t, horizon_h, table, strict, max_staleness, max_f107_age, realtime, miss):
+    age, pr = f107_age(t, horizon_h, table, max_staleness)
+    if age is None:
+        warnings.warn("driver table has no f107_T column (store written by an older mltdm); "
+                      "F10.7 age not checked. Run den_apx.update_feat() to add it.", stacklevel=3)
+        return
+    lim = pd.Timedelta(max_f107_age)
+    old = (age > lim) & ~miss            # NaT compares False
+    if not old.any():
+        return
+    rt = old & (pr | bool(realtime))
+    hist = old & ~rt
+    amax = age[old].max()
+    if rt.any():
+        why = "forecast mode" if realtime else "near-real-time (prelim) driver rows"
+        msg = (f"F10.7 is stale for {int(rt.sum())} of {len(t)} target times at horizon "
+               f"{horizon_h:g} h ({why}; target times {_ranges_txt(t[rt])}): the latest F10.7 "
+               f"value is up to {amax} old at the issue time (limit {max_f107_age}). The F10.7 "
+               f"source may have stalled; run den_apx.update_feat() or check the source.")
+        if strict:
+            raise ValueError(msg)
+        warnings.warn(msg, stacklevel=3)
+    if hist.any():
+        warnings.warn(f"F10.7 is older than {max_f107_age} for {int(hist.sum())} historical "
+                      f"target times at horizon {horizon_h:g} h (target times "
+                      f"{_ranges_txt(t[hist])}; up to {age[hist].max()} old): a gap in the "
+                      f"archive F10.7, the last value is carried forward as in training.",
+                      stacklevel=3)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -427,8 +506,15 @@ def drivers_from_raw(raw_dst: pd.DataFrame, raw_f107: pd.DataFrame,
     """The ``drivers`` table from the raw series (REF ``build_driver_table`` + flags).
 
     Columns: the 24 :data:`DRIVER_COLUMNS` (float32), ``prelim``,
-    ``src_dst_last`` (source of the row's own Dst value) and ``src_f107_last``
-    (source of the latest F10.7 available at ``T``); index ``T``.
+    ``src_dst_last`` (source of the row's own Dst value), ``src_f107_last``
+    (source of the latest F10.7 available at ``T``) and ``f107_T``
+    (datetime64[ns]: availability time, date + 22 h, of the F10.7 value the
+    row carries; NaT before the first value); index ``T``.
+
+    ``f107_T`` is not a model feature. REF carries the latest daily F10.7 in
+    every hourly row with no age limit, so a stalled F10.7 source would
+    silently reuse an old value; :func:`check_coverage` uses ``f107_T`` to
+    detect that.
 
     ``prelim`` rule: a raw value is near-real-time if its ``src`` is not in
     :data:`ARCHIVE_SOURCES` (``omni2``, ``kyoto_prov``). EWMAs carry
@@ -451,17 +537,20 @@ def drivers_from_raw(raw_dst: pd.DataFrame, raw_f107: pd.DataFrame,
     ds = ds[rd["Dst"].notna().to_numpy()]
     ds = ds[~ds.index.duplicated(keep="last")]
     src_dst = ds.reindex(T).fillna("").to_numpy(dtype=object)
-    fsrc = pd.DataFrame({"T": _avail_f107(pd.DatetimeIndex(rf["Date"]), fs).astype("datetime64[ns]"),
-                         "s": rf["src"].astype(str).to_numpy()})[rf["F107"].notna().to_numpy()]
+    fT = _avail_f107(pd.DatetimeIndex(rf["Date"]), fs).astype("datetime64[ns]")
+    fsrc = pd.DataFrame({"T": fT, "s": rf["src"].astype(str).to_numpy(),
+                         "fT": fT})[rf["F107"].notna().to_numpy()]
     m = pd.merge_asof(pd.DataFrame({"T": T.astype("datetime64[ns]")}), fsrc.sort_values("T"),
                       on="T", direction="backward")
     src_f107 = m["s"].fillna("").to_numpy(dtype=object)
+    f107_T = pd.DatetimeIndex(m["fT"]).astype("datetime64[ns]")
 
     t_nrt = _first_nrt(rd, rf, fs)
     out = tab.copy()
     out["prelim"] = (T >= t_nrt) if t_nrt is not None else np.zeros(len(T), bool)
     out["src_dst_last"] = src_dst
     out["src_f107_last"] = src_f107
+    out["f107_T"] = f107_T.to_numpy()
     out.index.name = "T"
     return out
 
@@ -641,6 +730,11 @@ def _diff_drivers(old, new):
     ch = diff.any(axis=1)
     for c in ("prelim", "src_dst_last", "src_f107_last"):
         ch |= (o[c].to_numpy() != n[c].to_numpy())
+    if "f107_T" in o.columns and "f107_T" in n.columns:
+        x, y = o["f107_T"], n["f107_T"]
+        ch |= ~((x == y) | (x.isna() & y.isna())).to_numpy()
+    elif "f107_T" in n.columns:          # store written before f107_T existed
+        ch |= True
     return {"added": int(len(ni.difference(oi))), "removed": int(len(oi.difference(ni))),
             "changed": int(ch.sum())}
 
@@ -855,7 +949,7 @@ def load_feat(sdate, edate, update: bool = True, path=None, local_dir=None):
     Returns
     -------
     table : DataFrame indexed by ``T`` (datetime64[ns]): DRIVER_COLUMNS,
-        ``prelim``, ``src_dst_last``, ``src_f107_last``
+        ``prelim``, ``src_dst_last``, ``src_f107_last``, ``f107_T``
     report : dict with ``coverage_start``, ``coverage_end`` (whole store),
         ``n_rows``, ``n_prelim`` (in ``table``), ``prelim_start``,
         ``last_omni2_dst``, ``last_omni2_f107``, ``updated``, ``path``

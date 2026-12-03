@@ -40,6 +40,9 @@ def assert_frames_equal(a, b):
         x, y = a[c], b[c]
         if x.dtype.kind == "f" or y.dtype.kind == "f":
             np.testing.assert_array_equal(x.to_numpy(float), y.to_numpy(float), err_msg=c)
+        elif x.dtype.kind == "M" or y.dtype.kind == "M":
+            np.testing.assert_array_equal(x.to_numpy("datetime64[ns]").view("i8"),
+                                          y.to_numpy("datetime64[ns]").view("i8"), err_msg=c)
         else:
             assert (x.astype(str).to_numpy() == y.astype(str).to_numpy()).all(), c
 
@@ -190,6 +193,84 @@ def test_staleness_gap_nan_and_check_coverage():
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# F10.7 age (f107_T)
+# ─────────────────────────────────────────────────────────────────────────────
+def _age_world(f107_end="2020-03-20", nrt_from="2020-03-15", f107_gap=None):
+    """Hourly Dst to 2020-03-31 23:00; daily F10.7 ending at ``f107_end``.
+
+    Raw values from ``nrt_from`` on (Dst and F10.7) are near-real-time
+    (kyoto_rt / celestrak), unless ``nrt_from`` is None. ``f107_gap`` = (d0, d1)
+    removes those F10.7 days (an archive gap).
+    """
+    hours = pd.date_range("2020-01-01", "2020-03-31 23:00", freq="h")
+    dst = pd.Series(-10.0 - np.arange(len(hours)) % 7, index=hours)
+    days = pd.date_range("2020-01-01", f107_end, freq="D")
+    f107 = pd.Series(100.0 + np.arange(len(days)) % 5, index=days)
+    if f107_gap is not None:
+        f107 = f107[(f107.index < f107_gap[0]) | (f107.index > f107_gap[1])]
+    rd, rf = raw_frames(dst, f107)
+    if nrt_from is not None:
+        rd.loc[rd["DateTime"] >= nrt_from, "src"] = "kyoto_rt"
+        rf.loc[rf["Date"] >= nrt_from, "src"] = "celestrak"
+    return af.drivers_from_raw(rd, rf), dst, f107
+
+
+def test_f107_T_column_values():
+    drv, dst, f107 = _age_world(nrt_from=None)
+    assert drv["f107_T"].dtype == "datetime64[ns]"
+    d = pd.Timestamp("2020-03-10")
+    assert drv.loc[d + pd.Timedelta(hours=21), "f107_T"] == d - D + pd.Timedelta(hours=22)
+    assert drv.loc[d + pd.Timedelta(hours=22), "f107_T"] == d + pd.Timedelta(hours=22)
+    assert pd.isna(drv.loc[pd.Timestamp("2020-01-01 05:00"), "f107_T"])    # before the first F10.7
+    # REF feature values unchanged by the extra column
+    ref = af.build_driver_table(af.prepare_dst(dst), af.prepare_f107(f107))
+    assert_frames_equal(drv[list(af.DRIVER_COLUMNS)], ref)
+    # stalled source: the last value (2020-03-20) is carried in every later row
+    assert (drv.loc["2020-03-25":, "f107_T"] == pd.Timestamp("2020-03-20 22:00")).all()
+    age, pr = af.f107_age(pd.DatetimeIndex(["2020-03-25 22:00"]), 0, drv)
+    assert age[0] == pd.Timedelta(days=5) and not pr[0]
+
+
+def test_f107_stalled_source_raises_for_prelim_rows():
+    drv, _, _ = _age_world()
+    ok = pd.DatetimeIndex(["2020-03-23 21:00"])            # age 71 h < 72 h
+    bad = pd.DatetimeIndex(["2020-03-23 23:00", "2020-03-28 12:00"])
+    assert not af.check_coverage(ok, 0, drv).any()
+    with pytest.raises(ValueError, match="F10.7 is stale"):
+        af.check_coverage(ok.append(bad), 0, drv)
+    with pytest.warns(UserWarning, match="F10.7 is stale"):
+        m = af.check_coverage(ok.append(bad), 0, drv, strict=False)
+    assert not m.any()                                      # stale F10.7 is not "missing"
+    # the age is taken at the issue time t - tau
+    assert not af.check_coverage(pd.DatetimeIndex(["2020-03-24 03:00"]), 6, drv).any()
+    with pytest.raises(ValueError, match="horizon 6 h"):
+        af.check_coverage(pd.DatetimeIndex(["2020-03-24 05:00"]), 6, drv)
+    # the check can be disabled
+    assert not af.check_coverage(bad, 0, drv, max_f107_age=None).any()
+
+
+def test_f107_archive_gap_warns_only():
+    drv, _, _ = _age_world(f107_end="2020-03-31", nrt_from=None,
+                           f107_gap=("2020-03-10", "2020-03-14"))
+    t = pd.DatetimeIndex(["2020-03-14 12:00"])              # last value 03-09 22:00 -> 4.6 d
+    import warnings as _w
+    with pytest.warns(UserWarning, match="historical"):
+        m = af.check_coverage(t, 0, drv)                     # strict, but archive rows: no raise
+    assert not m.any()
+    with pytest.raises(ValueError, match="forecast mode"):
+        af.check_coverage(t, 0, drv, realtime=True)
+    with _w.catch_warnings():
+        _w.simplefilter("error")
+        af.check_coverage(pd.DatetimeIndex(["2020-03-09 23:00"]), 0, drv)   # fresh: silent
+
+
+def test_check_coverage_table_without_f107_T():
+    drv, _, _ = _age_world(nrt_from=None)
+    with pytest.warns(UserWarning, match="f107_T"):
+        af.check_coverage(pd.DatetimeIndex(["2020-03-28 12:00"]), 0, drv.drop(columns="f107_T"))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # 8.5 store: synthetic world with monkeypatched sources
 # ─────────────────────────────────────────────────────────────────────────────
 class World:
@@ -285,7 +366,9 @@ def test_build(world, tmp_path):
     assert rd.loc[rd["src"] == "omni2", "DateTime"].max() == world.omni_end_dst
     assert rd.loc[rd["src"] == "kyoto_rt", "DateTime"].min() == world.omni_end_dst + H
     assert rf.loc[rf["src"] == "celestrak", "Date"].min() == world.omni_end_f107 + D
-    assert list(drv.columns) == list(af.DRIVER_COLUMNS) + ["prelim", "src_dst_last", "src_f107_last"]
+    assert list(drv.columns) == list(af.DRIVER_COLUMNS) + ["prelim", "src_dst_last", "src_f107_last",
+                                                    "f107_T"]
+    assert drv["f107_T"].dtype == "datetime64[ns]"
     assert drv.index.dtype == "datetime64[ns]"
     # prelim from the first near-real-time value: F10.7 2020-06-30 available 22:00
     t_nrt = min(world.omni_end_dst + 2 * H, world.omni_end_f107 + D + pd.Timedelta(hours=22))
