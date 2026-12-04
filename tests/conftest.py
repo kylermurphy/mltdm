@@ -1,6 +1,6 @@
 """Shared pytest configuration for mltdm.
 
-Markers (registered here, not in pyproject.toml):
+Markers (registered in pyproject.toml [tool.pytest.ini_options]):
   network     needs internet access; skipped unless ``-m network`` is given
               or MLTDM_RUN_NETWORK=1 is set
   slow        takes more than about a minute
@@ -15,12 +15,6 @@ import pytest
 
 DATA = Path(__file__).parent / "data"
 GOLDEN_HORIZONS = (0, 6, 24, 48)
-
-
-def pytest_configure(config):
-    config.addinivalue_line("markers", "network: needs internet access")
-    config.addinivalue_line("markers", "slow: takes more than about a minute")
-    config.addinivalue_line("markers", "needs_model: needs the unpacked den_apx model files")
 
 
 def apx_model_available() -> bool:

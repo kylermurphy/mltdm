@@ -5,6 +5,52 @@ ln rho(h, X) = mu(h) + sum_k a_k(X) v_k(h)        density surrogate (PCA, 10 mod
              + delta_O(X) * f_O(h, X)             oxygen-fraction correction
              + delta_H(X) * g(h)                  heating-mode correction
 
+Usage::
+
+    import mltdm.den_apx as den_apx
+    den_apx.setup()                 # once: download and install the model + driver store
+    m = den_apx.apx_den()
+
 The prediction engine lives in :mod:`mltdm.den_apx.apx_model`
 (``load_horizon(h).predict_points(X, alt)`` / ``.predict_profile(X, alts)``).
+
+Note: as in den_fx, ``den_apx.apx_den`` and ``den_apx.setup`` are the class and
+the function; get the modules with ``importlib.import_module('mltdm.den_apx.apx_den')``.
+Importing this package does not access the network or load any model.
 """
+from pathlib import Path
+
+from .apx_den import apx_den
+from .setup import setup
+from .apx_feat import build_feat, load_feat, update_feat
+
+__all__ = ["apx_den", "setup", "build_feat", "load_feat", "update_feat", "missing_files"]
+
+
+def missing_files(c_dat=None) -> list:
+    """Files required to run den_apx that do not exist (model VERSION.json, driver store)."""
+    if c_dat is None:
+        import mltdm
+        c_dat = mltdm.c_dat
+    d = Path(c_dat['data_dir'])
+    req = [d / c_dat.get('apx_model_dir', 'apx_model') / 'VERSION.json',
+           d / c_dat.get('apx_feat', 'apx_feat.hdf')]
+    return [f for f in req if not f.exists()]
+
+
+def _setup_hint(c_dat=None) -> bool:
+    """Print how to run setup() if required files are missing; True if a hint was printed."""
+    m_f = missing_files(c_dat)
+    if m_f:
+        print('Some files required for running the den_apx model are missing:')
+        for f in m_f:
+            print(f'\t{f}')
+        print('Run setup() to download and install them:')
+        print('\timport mltdm.den_apx as den_apx')
+        print('\tden_apx.setup()')
+        print('or install from a local copy of the archive:')
+        print("\tden_apx.setup(archive='path/to/apx_model.tar.gz')")
+    return bool(m_f)
+
+
+_setup_hint()

@@ -19,7 +19,10 @@ import pytest  # noqa: E402
 from matplotlib.collections import QuadMesh  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 
-from mltdm.den_apx import apx_den as ad  # noqa: E402
+import importlib  # noqa: E402
+
+# the module (mltdm.den_apx.apx_den is the class, as den_fx.fx_den)
+ad = importlib.import_module("mltdm.den_apx.apx_den")
 
 pytestmark = pytest.mark.needs_model
 

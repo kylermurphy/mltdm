@@ -50,7 +50,9 @@ class config():
             Dictionf containing all options from configuration file.
         """
         
-        req_keys = ['data_dir','fx_m', 'fxnoAE_m','fism_flare', 'omni', 'zenodo']
+        req_keys = ['data_dir','fx_m', 'fxnoAE_m','fism_flare', 'omni', 'zenodo',
+                    'apx_model', 'apx_model_dir', 'apx_feat', 'omni2', 'kyoto_rt',
+                    'kyoto_prov', 'f107_rt', 'apx_device']
         
         with open(self.yaml) as stream:
             try:

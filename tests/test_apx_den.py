@@ -3,16 +3,20 @@
 Model-dependent tests (``needs_model``) use the real driver store
 (``data_dir/apx_feat.hdf``) read-only with ``update=False``; no network.
 """
+import importlib
 import warnings
 
 import numpy as np
 import pandas as pd
 import pytest
 
+import mltdm
 from mltdm.subsol import subsol
-from mltdm.den_apx import apx_den as ad
 from mltdm.den_apx import apx_feat as af
 from mltdm.den_apx import apx_model as am
+
+# the module (mltdm.den_apx.apx_den is the class, as den_fx.fx_den)
+ad = importlib.import_module("mltdm.den_apx.apx_den")
 
 H = pd.Timedelta(hours=1)
 REF_WINDOW = (pd.Timestamp("2014-01-01"), pd.Timestamp("2015-10-15"))   # store != REF drivers here
@@ -413,3 +417,14 @@ def test_stalled_f107_api(tmp_path):
     with pytest.warns(UserWarning, match="historical"):
         r2 = m2.pred_den(bad + 6 * H, 0, 0, 400, issue_time=bad)
     assert np.isfinite(r2["den"]).all() and not r2["prelim"].any()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# device default from mltdm.yaml apx_device (no model needed)
+# ─────────────────────────────────────────────────────────────────────────────
+def test_device_default_from_config(monkeypatch):
+    monkeypatch.setitem(mltdm.c_dat, "apx_device", "cpu")
+    assert ad.apx_den(n_lat=3, n_lon=4, n_lt=4, update=False).device == "cpu"
+    assert ad.apx_den(n_lat=3, n_lon=4, n_lt=4, update=False, device="cuda").device == "cuda"
+    monkeypatch.delitem(mltdm.c_dat, "apx_device")
+    assert ad.apx_den(n_lat=3, n_lon=4, n_lt=4, update=False).device == "auto"

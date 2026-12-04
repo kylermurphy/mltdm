@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["."]  # list of folders that contain the packages (["."] by default)
-include = ["mltdm"]  # package names should match these glob patterns (["*"] by default)
+include = ["mltdm", "mltdm.*"]  # package names should match these glob patterns (["*"] by default)
 exclude = ["Notebooks"]  # exclude packages matching these glob patterns (empty by default)
 namespaces = false  # to disable scanning PEP 420 namespaces (true by default)
 
@@ -44,5 +44,18 @@ dependencies = [
     "scipy>=1.10.0",
     "python-dateutil>=2.8.2",
     "cartopy>=0.25.0",
-    "euvpy>=1.0.0"
+    "euvpy>=1.0.0",
+    "xgboost>=3.0",
+    "tables>=3.9"
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "network: needs internet access; skipped unless -m network or MLTDM_RUN_NETWORK=1",
+    "slow: takes more than about a minute",
+    "needs_model: needs the unpacked den_apx model files (den_apx.setup())",
 ]

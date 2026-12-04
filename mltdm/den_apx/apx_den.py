@@ -165,6 +165,12 @@ def _causal_table(table: pd.DataFrame, issue: pd.Timestamp) -> pd.DataFrame:
 # ─────────────────────────────────────────────────────────────────────────────
 # The model class
 # ─────────────────────────────────────────────────────────────────────────────
+def _default_device() -> str:
+    """mltdm.yaml ``apx_device`` (auto | cuda | cpu), default ``auto``."""
+    import mltdm
+    return str(mltdm.c_dat.get("apx_device", "auto") or "auto")
+
+
 class apx_den:
     """The OH_sur thermospheric density model (den_apx).
 
@@ -181,8 +187,10 @@ class apx_den:
         Default map altitude (km) for :meth:`pred_den_geo` / :meth:`pred_den_lt`.
     alts : array-like, optional
         Default profile altitude grid (km); 100..700 every 10 km.
-    device : {"auto", "cpu", "cuda"}
-        XGBoost device, passed to :func:`apx_model.load_horizon`.
+    device : {"auto", "cpu", "cuda"}, optional
+        XGBoost device, passed to :func:`apx_model.load_horizon`. Default
+        (None): mltdm.yaml ``apx_device`` (``auto`` if not set); an explicit
+        argument wins.
     feat_path : path, optional
         Driver store (default ``data_dir/apx_feat.hdf``), passed to :func:`apx_feat.load_feat`.
     update : bool
@@ -195,13 +203,13 @@ class apx_den:
     HORIZONS = HORIZONS
 
     def __init__(self, n_lat: int = 30, n_lon: int = 24, n_lt: int = 24, alt: float = 400.,
-                 alts=None, device: str = "auto", feat_path=None, update: bool = True):
+                 alts=None, device: str | None = None, feat_path=None, update: bool = True):
         self.n_lat = int(n_lat)
         self.n_lon = int(n_lon)
         self.n_lt = int(n_lt)
         self.alt = float(_check_alt(alt))
         self.alts = _check_alts(np.arange(100.0, 701.0, 10.0) if alts is None else alts)
-        self.device = device
+        self.device = _default_device() if device is None else device
         self.feat_path = feat_path
         self.update = update
         self.models = {}

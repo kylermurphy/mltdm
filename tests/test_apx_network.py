@@ -99,3 +99,41 @@ def test_f107_consistency_latest_year():
                           col="F10.7_OBS").set_index("Date")["F107"]
     d_obs = (obs - ref).dropna()
     assert d_obs.groupby(d_obs.index.month).mean().abs().max() > 1.0
+
+
+@pytest.mark.slow
+def test_setup_downloads_and_verifies(tmp_path, monkeypatch):
+    """den_apx.setup() from the Zenodo record into a temporary data_dir (horizon 48 only).
+
+    Downloads the whole archive (~840 MB). Skipped while the record has no
+    apx_model.tar.gz (a new Zenodo version must be uploaded first).
+    """
+    import importlib
+    import json
+    from urllib.parse import urljoin
+
+    import requests
+
+    from mltdm.den_apx import apx_feat as af
+    su = importlib.import_module("mltdm.den_apx.setup")
+
+    name = mltdm.c_dat.get("apx_model", "apx_model.tar.gz")
+    url = urljoin(urljoin(mltdm.c_dat["zenodo"], "files/"), name)
+    try:
+        r = requests.head(url, allow_redirects=True, timeout=30)
+    except requests.exceptions.RequestException as err:
+        pytest.skip(f"Zenodo unreachable ({type(err).__name__})")
+    if r.status_code == 404:
+        pytest.skip(f"{name} is not (yet) in the Zenodo record {mltdm.c_dat['zenodo']} (HTTP 404)")
+    r.raise_for_status()
+
+    data = tmp_path / "data"
+    monkeypatch.setitem(mltdm.c_dat, "data_dir", str(data))
+    calls = []
+    monkeypatch.setattr(af, "update_feat", lambda **kw: calls.append(kw) or {})
+    su.setup(horizons=[48])
+    mdir = data / mltdm.c_dat.get("apx_model_dir", "apx_model")
+    assert sorted(p.name for p in mdir.iterdir()) == ["VERSION.json", "h48"]
+    assert json.loads((mdir / "VERSION.json").read_text())["model"] == "OH_sur"
+    assert (data / mltdm.c_dat.get("apx_feat", "apx_feat.hdf")).is_file() and len(calls) == 1
+    assert not (data / name).exists()

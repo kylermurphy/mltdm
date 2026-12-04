@@ -27,3 +27,14 @@ omni2: https://spdf.gsfc.nasa.gov/pub/data/omni/low_res_omni/
 kyoto_rt: https://wdc.kugi.kyoto-u.ac.jp/dst_realtime/
 # Recent F10.7: CelesTrak F10.7_ADJ, observed rows only (equals OMNI2 F10.7, see docs/den_apx_f107_check.md)
 f107_rt: https://celestrak.org/SpaceData/SW-All.csv
+
+# den_apx model archive name on Zenodo (same record as den_fx, new version)
+apx_model: apx_model.tar.gz
+# folder under data_dir the archive is unpacked into (apx_model/h00 .. h48, VERSION.json)
+apx_model_dir: apx_model
+# den_apx driver-feature store under data_dir
+apx_feat: apx_feat.hdf
+# Kyoto WDC provisional Dst, monthly files (fills the gap between OMNI2 and real-time Dst)
+kyoto_prov: https://wdc.kugi.kyoto-u.ac.jp/dst_provisional/
+# XGBoost device for den_apx: auto | cuda | cpu (auto uses CUDA when it works, else the CPU)
+apx_device: auto
