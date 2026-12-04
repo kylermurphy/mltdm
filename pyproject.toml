@@ -10,6 +10,9 @@ include = ["mltdm", "mltdm.*"]  # package names should match these glob patterns
 exclude = ["Notebooks"]  # exclude packages matching these glob patterns (empty by default)
 namespaces = false  # to disable scanning PEP 420 namespaces (true by default)
 
+[tool.setuptools.package-data]
+mltdm = ["mltdm.yaml"]  # default configuration file, read by mltdm.config
+
 [project]
 name = "mltdm"
 version = "0.1.0"
