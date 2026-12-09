@@ -39,10 +39,24 @@ valid value of the sources above it):
 * F10.7: OMNI2 (``omni2``) -> CelesTrak observed ``F10.7_ADJ`` (``celestrak``).
 
 OMNI2 files are streamed into memory and never written to disk. Only the
-raw driver values derived from them are stored. The ``drivers`` table is
-always recomputed from the complete raw series (it takes seconds and is
-exact, whereas the 13-day F10.7 EWMA would need a warm-up of ~220 days to
-agree to 1e-5).
+raw driver values derived from them are stored. :func:`build_feat` computes
+the ``drivers`` table from the complete raw series. :func:`update_feat`
+splices: it finds the availability time ``T_c`` of the earliest raw value
+that was added, replaced, revised or removed (Dst label + 1 h, F10.7 date +
+22 h), recomputes the drivers from the raw data starting :data:`WARMUP`
+(365 days) before ``T_c`` and replaces the stored rows with ``T >= T_c``;
+stored rows with ``T < T_c`` are kept bit for bit (by causality they cannot
+change). The 13-day F10.7 EWMA needs ~220 days of warm-up to agree with a
+full recompute to 1e-5 (the trailing windows are at most 81 days), so
+spliced rows equal a full recompute to within float32 rounding (<= 1e-5).
+A full recompute is done when the store has no drivers, its driver columns
+(schema migration) or recorded settings differ from this version, or with
+``update_feat(full_recompute=True)``.
+
+Distribution: the store is published as its own file (``apx_feat.hdf``) in
+the mltdm Zenodo record, next to ``apx_model.tar.gz``. :func:`load_feat`
+downloads it (:func:`download_feat`) when no local store exists, and builds
+it from the sources only if that fails.
 
 ``prelim`` marks driver rows at or after the availability of the earliest
 near-real-time raw value (Kyoto real-time Dst, CelesTrak F10.7).
@@ -62,16 +76,21 @@ Updates and robustness
   Kyoto provisional every :data:`KYOTO_PROV_MIN_INTERVAL` (6 h), CelesTrak
   every :data:`CELESTRAK_MIN_INTERVAL` (3 h), Kyoto real-time on every
   update. Use ``update_feat(force=True)`` to fetch everything now.
-* Builds and updates hold the lock file ``<store>.lock`` (stale after
-  :data:`LOCK_STALE`); an update finding it held is skipped, a build waits.
-  The store is written to a temporary file and replaced atomically.
+* Builds, downloads and updates hold the lock file ``<store>.lock`` (stale
+  after :data:`LOCK_STALE`); an update finding it held is skipped, a build
+  or download waits. The store is written to a temporary file and replaced
+  atomically. An update that changes no raw value rewrites only the
+  ``meta`` record (fetch times), still via a temporary copy and an atomic
+  replace.
 """
 from __future__ import annotations
 
 import contextlib
 import glob
+import hashlib
 import json
 import os
+import shutil
 import socket
 import tempfile
 import time
@@ -85,6 +104,7 @@ import requests
 
 import mltdm
 from mltdm import io as mio
+from mltdm.den_apx import _zenodo
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -157,6 +177,12 @@ _LOCK_POLL_S = 2.0
 TMP_MAX_AGE = pd.Timedelta("1h")
 #: os.replace attempts on PermissionError (Windows: store open elsewhere)
 REPLACE_TRIES = 10
+
+#: update_feat splice: drivers are recomputed from the raw data starting this long
+#: before the availability time of the earliest changed raw value (the 13-day
+#: F10.7 EWMA needs ~220 days to agree with a full recompute to 1e-5; the
+#: trailing windows are at most 81 days)
+WARMUP = pd.Timedelta("365D")
 
 #: load_feat: time of the last failed update attempt per store (this session)
 _last_failed_update: dict = {}
@@ -900,7 +926,106 @@ def _no_counts(reason: str) -> dict:
     """update_feat result when nothing was done."""
     z = {"added": 0, "removed": 0, "replaced": 0, "revised": 0}
     return {"raw_dst": dict(z, replaced_from={}), "raw_f107": dict(z, replaced_from={}),
-            "drivers": {"added": 0, "removed": 0, "changed": 0}, "skipped": reason}
+            "drivers": {"added": 0, "removed": 0, "changed": 0},
+            "recompute": {"mode": "none", "from": None, "reason": reason}, "skipped": reason}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Driver recompute for updates: splice from the earliest changed raw value
+# ─────────────────────────────────────────────────────────────────────────────
+def _first_change(old, new, tcol, vcol):
+    """Earliest time label whose raw value was added, removed, replaced or revised (None)."""
+    m = old[[tcol, vcol, "src"]].merge(new[[tcol, vcol, "src"]], on=tcol, how="outer",
+                                       suffixes=("_o", "_n"), indicator=True)
+    if len(m) == 0:
+        return None
+    vo = m[f"{vcol}_o"].to_numpy(dtype=float)
+    vn = m[f"{vcol}_n"].to_numpy(dtype=float)
+    ch = ((m["_merge"] != "both").to_numpy()
+          | (m["src_o"].astype(str).to_numpy() != m["src_n"].astype(str).to_numpy())
+          | ~((vo == vn) | (np.isnan(vo) & np.isnan(vn))))
+    return pd.Timestamp(m.loc[ch, tcol].min()) if ch.any() else None
+
+
+def _driver_store_columns() -> list:
+    return list(DRIVER_COLUMNS) + ["prelim", "src_dst_last", "src_f107_last", "f107_T"]
+
+
+def _full_recompute_reason(drv0, meta0) -> str | None:
+    """Why the stored drivers cannot be spliced (None: they can)."""
+    if drv0 is None or len(drv0) == 0:
+        return "no stored drivers"
+    if list(drv0.columns) != _driver_store_columns():
+        return "stored driver columns differ (store migration)"
+    if meta0.get("feature_settings") != json.loads(json.dumps(asdict(SETTINGS))):
+        return "feature settings differ from this version"
+    if list(meta0.get("driver_columns") or []) != list(DRIVER_COLUMNS):
+        return "driver columns in meta differ from this version"
+    if list(meta0.get("archive_sources") or []) != list(ARCHIVE_SOURCES):
+        return "archive sources differ from this version"
+    return None
+
+
+def _from_avail(raw, avail, t0):
+    """Rows of the sorted raw frame with availability >= t0, plus the one before."""
+    i = int(np.searchsorted(avail.to_numpy(), np.datetime64(t0, "ns"), side="left"))
+    return raw.iloc[max(i - 1, 0):]
+
+
+def _recompute_drivers(rd0, rf0, drv0, meta0, rd, rf, full: bool = False):
+    """The ``drivers`` table for the updated raw series ``rd``/``rf``.
+
+    Splice (default): ``T_c`` = min(availability of the earliest changed raw
+    value, first stored row whose ``prelim`` flag disagrees with the full rule
+    for the new raw series). Rows ``T < T_c`` are taken from ``drv0``
+    unchanged; rows ``T >= T_c`` are recomputed from the raw values available
+    from ``T_c - WARMUP`` on (plus the value just before), with ``prelim``
+    from the earliest near-real-time value of the WHOLE raw series.
+
+    Full recompute if ``full``, or :func:`_full_recompute_reason` gives one.
+
+    Returns ``(drivers, info)``; ``info`` = {"mode": "full" | "splice" |
+    "none", "from": str(T_c) or None, "reason": str or None}.
+    """
+    fs = SETTINGS
+    reason = "full_recompute=True" if full else _full_recompute_reason(drv0, meta0)
+    if reason:
+        return drivers_from_raw(rd, rf), {"mode": "full", "from": None, "reason": reason}
+    cand = []
+    td = _first_change(rd0, rd, "DateTime", "Dst")
+    if td is not None:
+        cand.append(_avail_dst(td, fs))
+    tf = _first_change(rf0, rf, "Date", "F107")
+    if tf is not None:
+        cand.append(_avail_f107(tf, fs))
+    t_nrt = _first_nrt(rd, rf, fs)
+    T0 = pd.DatetimeIndex(drv0.index)
+    want = (T0 >= t_nrt) if t_nrt is not None else np.zeros(len(T0), bool)
+    bad = np.flatnonzero(drv0["prelim"].to_numpy(dtype=bool) != np.asarray(want, dtype=bool))
+    if len(bad):                          # cannot happen for a consistent store; defensive
+        cand.append(T0[bad[0]])
+    if not cand:
+        return drv0, {"mode": "none", "from": None, "reason": "no raw value changed"}
+    tc = pd.Timestamp(min(cand))
+    if tc <= T0[0]:
+        return drivers_from_raw(rd, rf), {"mode": "full", "from": str(tc),
+                                          "reason": "change before the first stored row"}
+    t0 = tc - WARMUP
+    rdw = _from_avail(rd, _avail_dst(pd.DatetimeIndex(rd["DateTime"]), fs), t0)
+    rfw = _from_avail(rf, _avail_f107(pd.DatetimeIndex(rf["Date"]), fs), t0)
+    part = drivers_from_raw(rdw, rfw)
+    part = part[part.index >= tc].copy()
+    part["prelim"] = ((part.index >= t_nrt) if t_nrt is not None
+                      else np.zeros(len(part), bool))
+    keep = drv0[drv0.index < tc]
+    drv = pd.concat([keep, part]) if len(part) else keep.copy()
+    drv.index = pd.DatetimeIndex(drv.index).astype("datetime64[ns]")
+    drv.index.name = "T"
+    drv["prelim"] = drv["prelim"].astype(bool)
+    for c in ("src_dst_last", "src_f107_last"):
+        drv[c] = drv[c].astype(str).astype(object)
+    drv["f107_T"] = pd.DatetimeIndex(drv["f107_T"]).astype("datetime64[ns]").to_numpy()
+    return drv, {"mode": "splice", "from": str(tc), "reason": None}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1075,6 +1200,186 @@ def _write_store(path, raw_dst, raw_f107, drivers, meta):
         raise
 
 
+def _write_meta_only(path, meta):
+    """Replace only the ``meta`` record: copy the store to a temporary file in the
+    same folder, rewrite ``meta`` there, then replace ``path`` atomically.
+
+    Used by updates that changed no raw value (the data tables are copied
+    byte for byte instead of being serialized again).
+    """
+    path = Path(path)
+    _clean_tmp(path)
+    txt = json.dumps(meta, default=str)
+    if len(txt) > _META_LEN:
+        raise ValueError("meta record too long")
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+    os.close(fd)
+    try:
+        shutil.copyfile(path, tmp)
+        with pd.HDFStore(tmp, mode="a") as st:
+            st.put("meta", pd.DataFrame({"json": [txt]}), format="table",
+                   min_itemsize={"json": _META_LEN}, complevel=_COMPLEVEL, complib="zlib")
+        with open(tmp, "rb+") as f:
+            os.fsync(f.fileno())
+        _replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _wait_for_lock(path: Path, lock: Path, existed: bool, what: str = "built") -> bool:
+    """Acquire ``lock``, waiting up to :data:`LOCK_WAIT` for another process.
+
+    Returns False (lock not held) if the store did not exist at the start
+    (``existed`` False) and the other process created it meanwhile; raises
+    TimeoutError after :data:`LOCK_WAIT`.
+    """
+    deadline = time.monotonic() + LOCK_WAIT.total_seconds()
+    waited = False
+    while not _acquire_lock(lock):
+        if not existed and path.is_file():
+            print(f"{path} was {what} by another process")
+            return False
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{lock} is held by another process ({_lock_owner(lock)}) for more "
+                               f"than {LOCK_WAIT}; remove it if that process is gone")
+        if not waited:
+            print(f"Waiting for another process to release {lock} ({_lock_owner(lock)})")
+            waited = True
+        _sleep(_LOCK_POLL_S)
+    if waited and not existed and path.is_file():
+        _release_lock(lock)
+        print(f"{path} was {what} by another process")
+        return False
+    return True
+
+
+def _md5(path, bufsize=1 << 22) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        while chunk := f.read(bufsize):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _check_store_file(path, name="the store") -> dict:
+    """Check that ``path`` is a readable den_apx store; return its meta (RuntimeError if not)."""
+    try:
+        with pd.HDFStore(path, mode="r") as st:
+            keys = {k.lstrip("/") for k in st.keys()}
+            missing = {"raw_dst", "raw_f107", "drivers", "meta"} - keys
+            if missing:
+                raise ValueError(f"missing tables {sorted(missing)}")
+            meta = json.loads(st["meta"]["json"].iloc[0])
+            row = st.select("drivers", start=0, stop=1)
+        cols = set(DRIVER_COLUMNS) | {"T", "prelim"}
+        if not cols <= set(row.columns):
+            raise ValueError(f"drivers table lacks {sorted(cols - set(row.columns))}")
+        if not meta.get("coverage_end"):
+            raise ValueError("meta has no coverage_end")
+    except Exception as err:            # noqa: BLE001 - PyTables / HDF5 / JSON / checks above
+        txt = (str(err).strip().splitlines() or [""])[-1]
+        raise RuntimeError(f"{name} is not a valid den_apx driver store "
+                           f"({type(err).__name__}: {txt})") from err
+    return meta
+
+
+def download_feat(path=None, force: bool = False) -> Path:
+    """Download the prebuilt driver-feature store from the mltdm Zenodo record.
+
+    The store is a separate file of the record (name: mltdm.yaml
+    ``apx_feat``, default ``apx_feat.hdf``; the record also holds
+    ``apx_model.tar.gz``). It is downloaded to a temporary file next to
+    ``path``, checked against the record's md5 (when the Zenodo API
+    answers), opened to check that it is a valid store, and then moved into
+    place atomically while holding the store lock (``<store>.lock``; waits
+    for another process holding it, up to :data:`LOCK_WAIT`). On any failure
+    nothing is placed. The downloaded store ends where the published copy
+    ends; :func:`update_feat` (run by :func:`load_feat` when needed) brings
+    it up to date.
+
+    Parameters
+    ----------
+    path : str or Path, optional
+        Store file; default ``data_dir/apx_feat.hdf``.
+    force : bool
+        Download even if ``path`` exists; the existing store is first copied
+        to ``<store>.bak``. Default: an existing store is kept (no download).
+
+    Returns
+    -------
+    Path of the store.
+
+    Raises
+    ------
+    FileNotFoundError
+        The file is not in the Zenodo record (HTTP 404, e.g. not uploaded yet).
+    RuntimeError
+        md5 mismatch, an invalid file, or the Zenodo record could not be resolved.
+    requests.exceptions.RequestException, OSError
+        Network or disk errors.
+    """
+    path = store_path(path)
+    name = mltdm.c_dat.get("apx_feat", "apx_feat.hdf")
+    if path.is_file() and not force:
+        print(f"Driver-feature store {path} exists; download_feat(force=True) replaces it.")
+        return path
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = _lock_path(path)
+    if not _wait_for_lock(path, lock, path.is_file(), what="created"):
+        return path
+    try:
+        if path.is_file() and not force:            # created while we waited
+            return path
+        record = _zenodo.record_url()
+        url = _zenodo.file_url(record, name)
+        _clean_tmp(path)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.download.tmp")
+        part = tmp.with_name(tmp.name + ".part")
+        print(f"Downloading the den_apx driver-feature store {url}")
+        try:
+            try:
+                mio.dl_file(url, tmp)
+            except requests.exceptions.HTTPError as err:
+                if _zenodo.is_404(err):
+                    raise FileNotFoundError(
+                        f"{name} is not in the Zenodo record {record} (HTTP 404; not uploaded "
+                        f"yet?)") from err
+                raise
+            if not tmp.is_file():
+                raise RuntimeError(f"download of {url} produced no file")
+            md5 = _zenodo.zenodo_md5(record, name)
+            if md5 is None:
+                print("Zenodo md5 not available; checking that the file is a valid store.")
+            else:
+                got = _md5(tmp)
+                if got != md5:
+                    raise RuntimeError(f"md5 of the downloaded {name} ({got}) does not match "
+                                       f"Zenodo ({md5}); the store was not installed")
+                print("Download md5 matches the Zenodo record.")
+            meta = _check_store_file(tmp, f"the downloaded {name}")
+            if path.is_file():                      # force
+                bak = path.with_name(path.name + ".bak")
+                shutil.copy2(path, bak)
+                print(f"Previous driver-feature store saved as {bak}")
+            _replace(tmp, path)
+        finally:
+            for p in (tmp, part):
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+        print(f"Installed the driver-feature store {path} (drivers T = {meta.get('coverage_start')} "
+              f".. {meta.get('coverage_end')}, last OMNI2 Dst {meta.get('last_omni2_dst')}, "
+              f"{meta.get('n_prelim')} prelim rows)")
+        return path
+    finally:
+        _release_lock(lock)
+
+
 def _meta(raw_dst, raw_f107, drivers, sdate, edate, old=None, counts=None):
     now = _utcnow()
     od = raw_dst.loc[raw_dst["src"] == "omni2", "DateTime"]
@@ -1199,24 +1504,9 @@ def build_feat(sdate=DEFAULT_SDATE, edate=None, path=None, local_dir=None) -> Pa
     edate = _utcnow() if edate is None else _naive_utc(edate)[0]
     path.parent.mkdir(parents=True, exist_ok=True)
     lock = _lock_path(path)
-    existed = path.is_file()
-    deadline = time.monotonic() + LOCK_WAIT.total_seconds()
-    waited = False
-    while not _acquire_lock(lock):
-        if not existed and path.is_file():
-            print(f"{path} was built by another process")
-            return path
-        if time.monotonic() > deadline:
-            raise TimeoutError(f"{lock} is held by another process ({_lock_owner(lock)}) for more "
-                               f"than {LOCK_WAIT}; remove it if that process is gone")
-        if not waited:
-            print(f"Waiting for another process to release {lock} ({_lock_owner(lock)})")
-            waited = True
-        _sleep(_LOCK_POLL_S)
+    if not _wait_for_lock(path, lock, path.is_file(), what="built"):
+        return path
     try:
-        if waited and not existed and path.is_file():
-            print(f"{path} was built by another process")
-            return path
         print(f"Building den_apx driver store {path} for {sdate} .. {edate}")
         status = {}
         rd, rf = _assemble(_empty_raw_dst(), _empty_raw_f107(), sdate, edate, sdate, local_dir,
@@ -1230,7 +1520,8 @@ def build_feat(sdate=DEFAULT_SDATE, edate=None, path=None, local_dir=None) -> Pa
         _release_lock(lock)
 
 
-def update_feat(edate=None, path=None, local_dir=None, force: bool = False) -> dict:
+def update_feat(edate=None, path=None, local_dir=None, force: bool = False,
+                full_recompute: bool = False) -> dict:
     """Update the store: replace near-real-time values by archive data, extend to ``edate``.
 
     1. Load the store.
@@ -1245,8 +1536,16 @@ def update_feat(edate=None, path=None, local_dir=None, force: bool = False) -> d
        the next successful update replaces them).
     3. Fill and extend from Kyoto provisional / real-time Dst and CelesTrak
        F10.7 up to ``edate`` (default now).
-    4. Recompute the whole ``drivers`` table from the raw series (exact; see
-       the module docstring), write atomically, and log what changed.
+    4. Splice the ``drivers`` table: stored rows before the availability
+       time ``T_c`` of the earliest changed raw value are kept unchanged,
+       rows from ``T_c`` on are recomputed from the raw data starting
+       :data:`WARMUP` (365 days) before ``T_c`` (equal to a full recompute
+       within float32 rounding, <= 1e-5; see the module docstring). A full
+       recompute is done for a store without drivers, with different driver
+       columns (migration) or settings, or with ``full_recompute=True``.
+       The store is written atomically and what changed is logged. If no
+       raw value changed, only the ``meta`` record (fetch times, ``edate``)
+       is rewritten.
 
     Per-source throttle (unless ``force=True``): OMNI2 is re-streamed at
     most every :data:`OMNI2_MIN_INTERVAL` (6 h), or after
@@ -1271,12 +1570,17 @@ def update_feat(edate=None, path=None, local_dir=None, force: bool = False) -> d
     path, local_dir : as :func:`build_feat`.
     force : bool
         Fetch every source, ignoring the per-source throttle.
+    full_recompute : bool
+        Recompute the whole ``drivers`` table from the raw series instead of
+        splicing (default False).
 
     Returns
     -------
     dict of counts: ``raw_dst`` / ``raw_f107`` (added, removed, replaced,
-    revised, replaced_from) and ``drivers`` (added, removed, changed); plus
-    ``skipped`` (reason) when nothing was done.
+    revised, replaced_from) and ``drivers`` (added, removed, changed);
+    ``recompute`` ({"mode": "splice" | "full" | "none", "from": first
+    recomputed T or None, "reason": why full / none}); plus ``skipped``
+    (reason) when nothing was done.
     """
     path = store_path(path)
     if not path.is_file():
@@ -1287,12 +1591,12 @@ def update_feat(edate=None, path=None, local_dir=None, force: bool = False) -> d
               f"update skipped, using the store as it is")
         return _no_counts("locked by another process")
     try:
-        return _update(path, edate, local_dir, force)
+        return _update(path, edate, local_dir, force, full_recompute)
     finally:
         _release_lock(lock)
 
 
-def _update(path, edate, local_dir, force):
+def _update(path, edate, local_dir, force, full_recompute=False):
     rd0, rf0, drv0, meta0 = _read_store(path)
     now = _utcnow()
     sdate = pd.Timestamp(meta0.get("sdate", DEFAULT_SDATE))
@@ -1331,13 +1635,17 @@ def _update(path, edate, local_dir, force):
     status = {}
     rd, rf = _assemble(rd0, rf0, sdate, edate, omni_from, local_dir,
                        omni_required=False, skip=skip, status=status)
-    drv = drivers_from_raw(rd, rf)
+    drv, info = _recompute_drivers(rd0, rf0, drv0, meta0, rd, rf, full=full_recompute)
     counts = {"raw_dst": _diff_raw(rd0, rd, "DateTime", "Dst"),
               "raw_f107": _diff_raw(rf0, rf, "Date", "F107"),
-              "drivers": _diff_drivers(drv0, drv)}
+              "drivers": _diff_drivers(drv0, drv),
+              "recompute": info}
     meta = _meta(rd, rf, drv, sdate, edate, old=meta0, counts=counts)
     meta = _fetch_meta(meta, status, edate, now)
-    _write_store(path, rd, rf, drv, meta)
+    if info["mode"] == "none":
+        _write_meta_only(path, meta)            # raw and drivers unchanged
+    else:
+        _write_store(path, rd, rf, drv, meta)
     c = counts
     print(f"Dst values: {c['raw_dst']['added']} added, {c['raw_dst']['replaced']} replaced "
           f"{c['raw_dst']['replaced_from'] or ''}, {c['raw_dst']['revised']} revised, "
@@ -1345,8 +1653,11 @@ def _update(path, edate, local_dir, force):
     print(f"F10.7 values: {c['raw_f107']['added']} added, {c['raw_f107']['replaced']} replaced "
           f"{c['raw_f107']['replaced_from'] or ''}, {c['raw_f107']['revised']} revised, "
           f"{c['raw_f107']['removed']} removed")
+    how = {"splice": f"recomputed from T = {info['from']}",
+           "full": f"full recompute: {info['reason']}",
+           "none": "no raw value changed, only meta rewritten"}[info["mode"]]
     print(f"Driver rows: {c['drivers']['added']} added, {c['drivers']['changed']} changed, "
-          f"{c['drivers']['removed']} removed")
+          f"{c['drivers']['removed']} removed ({how})")
     _log_summary(meta)
     return counts
 
@@ -1385,9 +1696,13 @@ def load_feat(sdate, edate, update: bool = True, path=None, local_dir=None):
 
     Reads the ``drivers`` rows with ``T`` in [sdate - 48 h - 2 h, edate]
     (enough for any horizon up to 48 h and the 2 h staleness limit). If the
-    store does not exist it is built (1995 to now, network access), **also
-    with** ``update=False`` (which only prevents updating an existing
-    store). If ``update`` is True,
+    store does not exist it is obtained, **also with** ``update=False``
+    (which only prevents updating an existing store): first downloaded from
+    the Zenodo record (:func:`download_feat`); if that fails (file not
+    uploaded, offline, md5 mismatch, ...) the reason is printed and the
+    store is built from the sources (:func:`build_feat`, 1995 to now,
+    network access). A downloaded store is then updated as below. If
+    ``update`` is True,
     a newer driver row can exist (floor(min(edate, now), 'h') > coverage
     end) and the store was last updated for a time more than
     :data:`UPDATE_MIN_INTERVAL` before min(edate, now), :func:`update_feat`
@@ -1404,16 +1719,25 @@ def load_feat(sdate, edate, update: bool = True, path=None, local_dir=None):
         ``n_rows``, ``n_prelim`` (in ``table``), ``prelim_start``,
         ``last_omni2_dst``, ``last_omni2_f107``, ``omni2_ok``,
         ``last_omni2_fetch``, ``last_omni2_error``, ``updated``,
-        ``update_error`` (None or the message of a failed update), ``path``
+        ``update_error`` (None or the message of a failed update), ``path``,
+        ``downloaded`` (the store was downloaded by this call)
     """
     path = store_path(path)
     sdate = _naive_utc(sdate)[0]
     edate = _naive_utc(edate)[0]
     updated = False
+    downloaded = False
     upd_err = None
     if not path.is_file():
-        build_feat(DEFAULT_SDATE, path=path, local_dir=local_dir)
-        updated = True
+        try:
+            download_feat(path=path)
+            downloaded = path.is_file()
+        except Exception as err:            # noqa: BLE001 - fall back to building it
+            print(f"den_apx: could not download the driver store ({type(err).__name__}: {err}); "
+                  f"building it from OMNI2/Kyoto/CelesTrak instead.")
+        if not path.is_file():
+            build_feat(DEFAULT_SDATE, path=path, local_dir=local_dir)
+            updated = True
     meta = read_meta(path)
     now = _utcnow()
     key = str(Path(path).resolve())
@@ -1437,7 +1761,7 @@ def load_feat(sdate, edate, update: bool = True, path=None, local_dir=None):
         tab = pd.read_hdf(path, "drivers", where=where).set_index("T")
     tab.index = pd.DatetimeIndex(tab.index).astype("datetime64[ns]")
     tab = tab.sort_index()
-    report = {"path": str(path), "updated": updated,
+    report = {"path": str(path), "updated": updated, "downloaded": downloaded,
               "coverage_start": meta.get("coverage_start"), "coverage_end": meta.get("coverage_end"),
               "n_rows": int(len(tab)), "n_prelim": int(tab["prelim"].sum()),
               "prelim_start": meta.get("prelim_start"),

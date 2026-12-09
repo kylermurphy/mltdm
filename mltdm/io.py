@@ -53,57 +53,190 @@ _SESSION = _make_session()
 # TODO I think this should be it's own submodule
 # TODO it could get quite big as we use more datasets
 
-def dl_file(url, filename):
-    r = requests.get(url, stream=True, allow_redirects=True)
-    if r.status_code != 200:
-        r.raise_for_status()  # Will only raise for 4xx codes, so...
-        raise RuntimeError(f"Request to {url} returned status code {r.status_code}")
-    file_size = int(r.headers.get('Content-Length', 0))
-    
-    # if requests couldn't get file size drop encoding to get it
-    if file_size == 0:
-        rs = requests.head(url, headers={'Accept-Encoding': None})
-        file_size = int(rs.headers.get('Content-Length', 0))
-        
-    
+# Timeouts (seconds) of the den_fx downloads. Every request below passes an
+# explicit timeout; den_fx.fx_feat also keeps socket.setdefaulttimeout(30) for
+# third-party code (EUVpy) that does not pass one.
+DL_TIMEOUT = (10, 60)        # dl_file/dl_file2: (connect, read between chunks)
+FISM_TIMEOUT = 60            # fism_flare_day: one daily .sav file
+OMNI_TIMEOUT = (30, 300)     # omni: one yearly 5-min file (~70 MB); the first value also
+                             # bounds the wait for the response headers (as the old 30 s socket default)
+
+REPLACE_TRIES = 10           # replace_file: attempts on PermissionError
+
+
+def replace_file(src, dst, tries: int=REPLACE_TRIES):
+    """os.replace(src, dst), retried on PermissionError.
+
+    On Windows a file that is open in another process (another Python
+    session, an HDF viewer, a virus scanner) cannot be replaced for a moment;
+    the replace is retried ``tries`` times with a short pause before a
+    PermissionError with an explanation is raised.
+    """
+    import time
+    last = None
+    for i in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as err:
+            last = err
+            if i < tries - 1:
+                time.sleep(min(0.3 * (i + 1), 1.0))
+    raise PermissionError(
+        f'could not replace {dst} ({tries} attempts): another process may have the '
+        f'file open. Close it and retry. ({last})') from last
+
+
+def write_hdf_atomic(df, path, key: str, **kwargs):
+    """Write ``df`` to the HDF file ``path`` (only ``key``) without ever
+    leaving a partial file.
+
+    The frame is written to a temporary file in the same folder, flushed to
+    disk and then moved over ``path`` (:func:`replace_file`). If anything
+    fails the temporary file is removed and ``path`` is unchanged.
+    ``kwargs`` go to ``DataFrame.to_hdf`` (e.g. format='table', complevel=2).
+    """
+    import tempfile
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + '.', suffix='.tmp', dir=path.parent)
+    os.close(fd)
+    try:
+        df.to_hdf(tmp, key=key, mode='w', **kwargs)
+        with open(tmp, 'rb+') as f:
+            os.fsync(f.fileno())
+        replace_file(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def file_md5(path, chunk: int=8 * 1024 * 1024) -> str:
+    """md5 hex digest of a file."""
+    import hashlib
+    h = hashlib.md5()
+    with open(path, 'rb') as f:
+        for b in iter(lambda: f.read(chunk), b''):
+            h.update(b)
+    return h.hexdigest()
+
+
+def zenodo_md5(record_url: str, name: str, timeout: float=15):
+    """md5 of the file ``name`` of a Zenodo record, from the Zenodo REST API.
+
+    Parameters
+    ----------
+    record_url : str
+        Record link, e.g. mltdm.c_dat['zenodo'] (https://zenodo.org/records/NNN/)
+        or the DOI link (https://doi.org/10.5281/zenodo.NNN).
+    name : str
+        File name in the record.
+
+    Returns
+    -------
+    The md5 hex digest, or None if the record or the file cannot be found
+    (offline, unknown link, no md5 checksum).
+    """
+    import re
+    m = re.search(r'/records?/(\d+)', str(record_url)) or re.search(r'zenodo\.(\d+)', str(record_url))
+    if not m:
+        return None
+    try:
+        r = requests.get(f'https://zenodo.org/api/records/{m.group(1)}', timeout=timeout)
+        r.raise_for_status()
+        for f in r.json().get('files', []):
+            if f.get('key') == name or f.get('filename') == name:
+                ck = str(f.get('checksum', ''))
+                return ck.split(':', 1)[1] if ck.startswith('md5:') else None
+    except (requests.exceptions.RequestException, ValueError, KeyError, TypeError):
+        return None
+    return None
+
+
+def _download(url, filename, timeout, progress):
+    """Stream ``url`` to ``filename`` through ``filename.part``.
+
+    The size is checked against Content-Length when the server gives it for
+    the unencoded body; the .part file is moved over ``filename`` only when
+    complete and is removed on any failure, so ``filename`` is either the
+    complete download or unchanged.
+    """
     path = pathlib.Path(filename).expanduser().resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    
-    desc = "(Unknown total file size)" if file_size == 0 else ""
-    post = f'Downloading: {url} to {filename}'
-    r.raw.read = functools.partial(r.raw.read, decode_content=True)  # Decompress if needed
-    with tqdm.wrapattr(r.raw, "read", total=file_size, desc=desc, postfix=post, position=0, leave=True) as r_raw:
-        with path.open("wb") as f:
-            shutil.copyfileobj(r_raw, f)
-    
-            
-def dl_file2(url, filename):  
-    r = requests.get(url, stream=True, allow_redirects=True)
+    part = path.with_name(path.name + '.part')
 
-    if r.status_code != 200:
-        r.raise_for_status()  # Will only raise for 4xx codes, so...
-        raise RuntimeError(f"Request to {url} returned status code {r.status_code}")
-    file_size = int(r.headers.get('Content-Length', 0))
-    
-    # if requests couldn't get file size drop encoding to get it
-    if file_size == 0:
-        rs = requests.head(url, headers={'Accept-Encoding': None})
-        file_size = int(rs.headers.get('Content-Length', 0))
+    r = requests.get(url, stream=True, allow_redirects=True, timeout=timeout)
+    try:
+        if r.status_code != 200:
+            r.raise_for_status()  # Will only raise for 4xx codes, so...
+            raise RuntimeError(f"Request to {url} returned status code {r.status_code}")
+        encoded = bool(r.headers.get('Content-Encoding'))
+        file_size = int(r.headers.get('Content-Length', 0) or 0)
+        # Content-Length is the size of the encoded (compressed) body
+        expected = file_size if (file_size and not encoded) else None
 
-    path = pathlib.Path(filename).expanduser().resolve()
-    path.parent.mkdir(parents=True, exist_ok=True)
+        # if requests couldn't get file size drop encoding to get it
+        # (only used for the progress bar)
+        if file_size == 0 or encoded:
+            try:
+                rs = requests.head(url, headers={'Accept-Encoding': None},
+                                   allow_redirects=True, timeout=timeout)
+                file_size = int(rs.headers.get('Content-Length', 0) or 0)
+            except requests.exceptions.RequestException:
+                file_size = 0
 
-    desc = "(Unknown total file size)" if file_size == 0 else ""
-          
-    block_size = 1024
-    with tqdm(total=file_size, unit="B", unit_scale=True, desc=desc, position=0, leave=True) as pbar:
-        with open(filename, "wb") as file:
-            for data in r.iter_content(block_size):
-                pbar.update(len(data))
-                file.write(data)
-        
+        n = 0
+        try:
+            with progress(file_size) as pbar, part.open('wb') as f:
+                for data in r.iter_content(1024 * 1024):
+                    if data:
+                        f.write(data)
+                        n += len(data)
+                        pbar.update(len(data))
+            if expected is not None and n != expected:
+                raise IOError(f'Incomplete download of {url}: {n} of {expected} bytes')
+            replace_file(part, path)
+        except BaseException:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            raise
+    finally:
+        r.close()
 
-        
+
+def dl_file(url, filename, timeout=DL_TIMEOUT):
+    """Download ``url`` to ``filename`` with a progress bar.
+
+    The data go to ``filename.part`` first, which replaces ``filename`` only
+    when the download is complete (size checked against Content-Length when
+    known); on failure the .part file is removed and an existing
+    ``filename`` is left unchanged. ``timeout``: requests (connect, read)
+    timeout in seconds.
+    """
+    desc_post = f'Downloading: {url} to {filename}'
+
+    def progress(file_size):
+        desc = "(Unknown total file size)" if file_size == 0 else ""
+        return tqdm(total=file_size or None, unit="B", unit_scale=True, desc=desc,
+                    postfix=desc_post, position=0, leave=True)
+
+    _download(url, filename, timeout, progress)
+
+
+def dl_file2(url, filename, timeout=DL_TIMEOUT):
+    """Same as :func:`dl_file` (other progress bar layout)."""
+    def progress(file_size):
+        desc = "(Unknown total file size)" if file_size == 0 else ""
+        return tqdm(total=file_size, unit="B", unit_scale=True, desc=desc, position=0, leave=True)
+
+    _download(url, filename, timeout, progress)
+
+
 def fism_flare(http_path: str=mltdm.c_dat['fism_flare'],
                data_path: str=mltdm.c_dat['data_dir'],
                rcols: list=None):
@@ -160,11 +293,53 @@ def fism_flare(http_path: str=mltdm.c_dat['fism_flare'],
     return df, desc
 
 
+def _readsav_url(url, data_path, timeout=FISM_TIMEOUT):
+    """readsav() of a downloaded .sav file; None (with a message) if it cannot be downloaded.
+
+    The file goes to its own temporary file in ``data_path``, removed afterwards.
+    A 404 (day not yet published) is skipped silently, as before.
+    """
+    import tempfile
+    os.makedirs(data_path, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='fism_', suffix='.sav', dir=data_path)
+    os.close(fd)
+    try:
+        try:
+            with urlopen(url, timeout=timeout) as r, open(tmp, 'wb') as f:
+                shutil.copyfileobj(r, f)
+        except urllib.error.HTTPError as err:
+            if err.code != 404:
+                print(f'Could not download {url}: HTTP {err.code} {err.reason}; skipping')
+            return None
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+            print(f'Could not download {url} ({err}); skipping')
+            return None
+        return readsav(tmp)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
 def fism_flare_day(http_path: str=mltdm.c_dat['fism_flare'],
                    data_path: str=mltdm.c_dat['data_dir'],
                    sdate: str='2024-01-01', edate: str='2024-01-02',
                    rcols: list=None):
-    # todo read in daily files to append to larger data file
+    """FISM2 flare-band daily files (FISM_bands_YYYYDDD_v02_01.sav) from sdate to edate.
+
+    A file found in ``data_path/YYYY/`` is read from there; otherwise it is
+    downloaded (timeout :data:`FISM_TIMEOUT` s) into a temporary file in
+    ``data_path`` that is removed after reading. Days that are not available
+    (404, not yet published) are skipped silently; days that fail otherwise
+    (HTTP error, unreachable server, timeout) are skipped with a message.
+
+    Returns
+    -------
+    Pandas dataframe with DateTime (rounded to the minute) and one column per
+    band (``rcols`` if given). If no day could be read the frame is empty,
+    with the columns ``rcols`` (or just DateTime).
+    """
     pre = 'FISM_bands_'
     suf = '_v02_01.sav'
 
@@ -176,61 +351,76 @@ def fism_flare_day(http_path: str=mltdm.c_dat['fism_flare'],
                        f'{x.year}',
                        f'{pre}{x.year}{x.day_of_year:03}{suf}')
                 for x in d_ser]
-    
-    df_r = pd.DataFrame()
+
+    frames = []
     print(f'Download and loading daily save files from {sdate}-{edate}')
     for fn_l, fn_w in tqdm(zip(fn_local, fn_http), total=len(fn_local)):
         df_i = pd.DataFrame()
-        
+
         if os.path.exists(fn_l):
             dat = readsav(fn_l)
         else:
-            fn_t = os.path.join(data_path,'temp.sav')
-            try:
-                urlretrieve(fn_w, fn_t)
-            except urllib.error.HTTPError as err:
-                #print(f'Could not download {fn_w}')
-                #print(f'A HTTPError was thrown: {err.code} {err.reason}')
+            dat = _readsav_url(fn_w, data_path)
+            if dat is None:
                 continue
-            dat = readsav(fn_t)
-        
+
         wvlen = dat['wavelength']
         ssi = dat['ssi']
-        
+
         df_i['DateTime'] = pd.to_datetime(dat['jd'], unit='D',origin='julian')
         for i in np.arange(0,wvlen.shape[0]):
             df_i[f'{round(wvlen[i]*1000)}_{i:02}'] = ssi[:,i]
-        
-        if df_r.empty:
-            df_r = df_i.copy()
-        else:
-            df_r = pd.concat([df_r,df_i],ignore_index=True)
-        
-    if os.path.exists(os.path.join(data_path,'temp.sav')):
-        os.remove(os.path.join(data_path,'temp.sav'))
-    
+
+        frames.append(df_i)
+
+    if not frames:
+        cols = list(rcols) if rcols else ['DateTime']
+        return pd.DataFrame({c: pd.Series(dtype='datetime64[ns]' if c == 'DateTime' else 'float64')
+                             for c in cols})
+
+    df_r = pd.concat(frames, ignore_index=True)
     df_r['DateTime'] = df_r['DateTime'].dt.round('1min')
     # TODO check if values are actually in columns
     if rcols:
         df_r=df_r[rcols]
-       
+
     return df_r
-    
+
+
+def _omni_source(http_path, fname):
+    """Full URL or local path of an OMNI file."""
+    from urllib.parse import urlparse
+    if urlparse(str(http_path)).scheme in ('http', 'https', 'ftp'):
+        return urljoin(str(http_path).rstrip('/') + '/', fname), True
+    return os.path.join(http_path, fname), False
+
 
 def omni(http_path: str=mltdm.c_dat['omni'],
          sdate: str='2003', edate: str='2004',
          rcols: list=None):
-    
+    """OMNI high-resolution 5-min data (omni_5minYYYY.asc) for the years of sdate to edate.
+
+    ``http_path`` is the directory URL (default mltdm.yaml 'omni') or a local
+    folder holding the yearly files. URLs are read with requests (timeout
+    :data:`OMNI_TIMEOUT`) into memory. A year that is not available (404 or
+    missing local file) is skipped with a message as long as another year
+    could be read; if none could be read FileNotFoundError is raised.
+
+    Returns
+    -------
+    Pandas dataframe of all OMNI columns (``rcols`` if given) with DateTime;
+    fill values are NaN.
+    """
     sdate = pd.to_datetime(sdate)
     edate = pd.to_datetime(edate)
-    d_ser = pd.date_range(start=f'{sdate.year}', 
+    d_ser = pd.date_range(start=f'{sdate.year}',
                           end=f'{edate.year}', freq='12MS')
     if d_ser.empty:
-        d_ser = pd.date_range(start=f'{sdate.year}', 
+        d_ser = pd.date_range(start=f'{sdate.year}',
                               end=f'{sdate.year+1}', freq='12MS')
-        
-    fn = [os.path.join(http_path,f'omni_5min{x.year}.asc') for x in d_ser]
-    
+
+    fn = [_omni_source(http_path, f'omni_5min{x.year}.asc') for x in d_ser]
+
     # TODO maybe at this to a _utils.py and import so it's less messy?
     # col names and bad data values
     dcols = {'Year':None, 'DOY':None, 'Hour':None, 'Minute':None,
@@ -244,51 +434,69 @@ def omni(http_path: str=mltdm.c_dat['omni'],
             'dynP':99.99, 'Esw':999.99, 'Beta':999.99, 'AlfvenMach':999.9,
             'X(s/c), GSE':9999.99, 'Y(s/c), GSE':9999.99, 'Z(s/c), GSE':9999.99,
             'BSN location, Xgse':9999.99, 'BSN location, Ygse':9999.99, 'BSN location, Zgse':9999.99,
-            'AE':99999, 'AL':99999, 'AU':99999, 'SYM_D index':99999, 'SYM_H index':99999, 
+            'AE':99999, 'AL':99999, 'AU':99999, 'SYM_D index':99999, 'SYM_H index':99999,
             'ASY_D index':99999, 'ASY_H index':99999, 'PC index':999.99, 'Na_Np Ratio':9.999,
             'MagnetosonicMach':99.9, 'Goes Proton flux (>10 MeV)':99999.99,
             'Goes Proton flux (>30 MeV)':99999.99, 'Goes Proton flux (>60 MeV)':99999.99}
-    
+
     # columns which hold dates
     dates = ['Year','DOY','Hour','Minute']
-    
-    # read data in chunks so that we can have a progess bar 
+
+    # read data in chunks so that we can have a progess bar
     # this only marginally slows things down
     ll = 1000 # number of lines to read in at a time
     nl = 105121 # number of lines in each file
     ni = int(nl*len(fn)/ll)+1 # number of itterations
-    
+
     om_dat = []
-    
+    missing = []
+
     with tqdm(total=ni) as pbar:
-        for f in fn:
+        for f, is_url in fn:
+            if is_url:
+                r = requests.get(f, timeout=OMNI_TIMEOUT)
+                if r.status_code == 404:
+                    print(f'{f} not found (404), skipping')
+                    missing.append(f)
+                    continue
+                r.raise_for_status()
+                src = StringIO(r.text)
+            else:
+                if not os.path.isfile(f):
+                    print(f'{f} not found, skipping')
+                    missing.append(f)
+                    continue
+                src = f
             for df_ch in pd.read_csv(
-                    f,sep='\s+', engine='python', 
-                    names=list(dcols.keys()),header=None, 
+                    src, sep=r'\s+', engine='python',
+                    names=list(dcols.keys()),header=None,
                     on_bad_lines='skip', chunksize=ll):
-                
+
                 om_dat.append(df_ch)
                 pbar.update(1)
-                
+
+    if not om_dat:
+        raise FileNotFoundError(f'No OMNI 5-min data found: {", ".join(missing)}')
+
     om_dat = pd.concat(om_dat,ignore_index=True)
-    
+
     # replace missing or bad data with NaN's
     for k, kval in dcols.items():
         if kval is None:
             continue
         om_dat.loc[om_dat[k] == kval, k] = np.nan
-    
+
     # create a datetime index
     dv = om_dat.loc[:,dates].astype('int32')
-    dt = [f"{x['Year']:04}{x['DOY']:03}{x['Hour']:02}{x['Minute']:02}" 
-          for index, x in dv.iterrows()]
-    
-    om_dat['DateTime'] = pd.to_datetime(dt, format='%Y%j%H%M')
-    
+    om_dat['DateTime'] = (pd.to_datetime(dv['Year'].astype(str), format='%Y')
+                          + pd.to_timedelta(dv['DOY'] - 1, unit='D')
+                          + pd.to_timedelta(dv['Hour'], unit='h')
+                          + pd.to_timedelta(dv['Minute'], unit='min')).astype('datetime64[ns]')
+
     # TODO check if values are actually in columns
     if rcols:
         om_dat = om_dat[rcols]
-    
+
     return om_dat
 
 def stream_kyoto_dst(url: str, session=None):

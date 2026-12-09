@@ -19,16 +19,18 @@ the function; get the modules with ``importlib.import_module('mltdm.den_apx.apx_
 Importing this package loads no model and does not access the network
 itself (importing :mod:`mltdm` resolves the Zenodo link of mltdm.yaml once,
 see :mod:`mltdm.config`); it only prints a hint if the model or the driver
-store is missing. The driver store is built/updated on first use
-(:func:`load_feat`), with network access.
+store is missing. A missing driver store is downloaded from Zenodo
+(:func:`download_feat`; built from the sources if that fails) and updated on
+first use (:func:`load_feat`), with network access.
 """
 from pathlib import Path
 
 from .apx_den import apx_den
 from .setup import setup
-from .apx_feat import build_feat, load_feat, update_feat
+from .apx_feat import build_feat, download_feat, load_feat, update_feat
 
-__all__ = ["apx_den", "setup", "build_feat", "load_feat", "update_feat", "missing_files"]
+__all__ = ["apx_den", "setup", "build_feat", "download_feat", "load_feat", "update_feat",
+           "missing_files"]
 
 
 def missing_files(c_dat=None) -> list:

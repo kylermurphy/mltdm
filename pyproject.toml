@@ -15,13 +15,17 @@ mltdm = ["mltdm.yaml"]  # default configuration file, read by mltdm.config
 
 [project]
 name = "mltdm"
-version = "0.1.0"
-description = "Random Forest Thermosphere Density Model"
+version = "0.2.0"
+description = "Machine-learning thermosphere density models: den_fx (random forest, 400 km) and den_apx (altitude-resolved OH_sur, 100-700 km)"
 authors = [
 	{ name = "Kyle Murphy" },
 	{ name = "Chris Bard" }
 ]
-requires-python = ">=3.10,<4.0.0"
+# <3.13: scikit-learn==1.5.1 (needed to load the den_fx skops models) has no
+# wheels for Python 3.13. Loosening the pin to scikit-learn>=1.5.1,<1.6 waits
+# for the real-model golden test (tests/test_fx_golden.py, -m needs_fx_model)
+# to pass in a fresh environment with the newer version.
+requires-python = ">=3.10,<3.13"
 readme = "README.md"
 
 classifiers = [
@@ -61,4 +65,5 @@ markers = [
     "network: needs internet access; skipped unless -m network or MLTDM_RUN_NETWORK=1",
     "slow: takes more than about a minute",
     "needs_model: needs the unpacked den_apx model files (den_apx.setup())",
+    "needs_fx_model: needs the den_fx model files in data_dir (den_fx.setup())",
 ]

@@ -1,15 +1,19 @@
 # -*- coding: utf-8 -*-
-"""Download, verify and install the den_apx model archive (``apx_model.tar.gz``).
+"""Download, verify and install the den_apx model archive (``apx_model.tar.gz``)
+and the driver-feature store (``apx_feat.hdf``).
 
-The archive (built by ``tools/package_apx.py``) holds::
+The Zenodo record holds both as separate files. The archive (built by
+``tools/package_apx.py``) holds::
 
     apx_model/VERSION.json
     apx_model/hXX/...            one folder per trained horizon
-    apx_feat.hdf                 (optional) prebuilt driver-feature store
+    apx_feat.hdf                 (optional, older archives only) prebuilt driver-feature store
     SHA256SUMS                   "<sha256>  <path>" for every file above
 
 :func:`setup` installs it as ``data_dir/apx_model`` (mltdm.yaml ``apx_model_dir``)
-and ``data_dir/apx_feat.hdf`` (``apx_feat``).
+and downloads the store as ``data_dir/apx_feat.hdf`` (``apx_feat``) with
+:func:`apx_feat.download_feat`, falling back to the archive's store if the
+archive carries one.
 """
 from __future__ import annotations
 
@@ -32,6 +36,7 @@ import requests
 
 import mltdm
 from mltdm.io import dl_file
+from mltdm.den_apx import _zenodo
 from mltdm.den_apx import apx_feat as _af
 from mltdm.den_apx import apx_model as _am
 
@@ -107,45 +112,13 @@ def _is_url(s) -> bool:
 
 
 def _record_url(c=None) -> str:
-    """URL of the Zenodo record (``mltdm.yaml`` 'zenodo'), ending in '/'.
-
-    mltdm resolves the DOI link at import; if that happened offline the
-    unresolved doi.org link is resolved here (and remembered in ``c``).
-    """
-    c = mltdm.c_dat if c is None else c
-    z = str(c["zenodo"])
-    if re.search(r"zenodo\.org/(?:api/)?records?/\d+", z):
-        return z.rstrip("/") + "/"
-    try:
-        with requests.get(z, timeout=30, allow_redirects=True, stream=True) as r:
-            status, url = r.status_code, r.url
-    except requests.exceptions.RequestException as err:
-        raise RuntimeError(f"Could not resolve the Zenodo record {z} ({type(err).__name__}); check "
-                           f"the network connection, or install from a local copy of the archive "
-                           f"with setup(archive=...)") from err
-    if status >= 400:
-        raise RuntimeError(f"Resolving the Zenodo record {z} failed (HTTP {status}); install from "
-                           f"a local copy of the archive with setup(archive=...)")
-    url = url.rstrip("/") + "/"
-    c["zenodo"] = url
-    return url
+    """URL of the Zenodo record (``mltdm.yaml`` 'zenodo'), ending in '/' (see :mod:`._zenodo`)."""
+    return _zenodo.record_url(c)
 
 
 def _zenodo_md5(zenodo_url: str, name: str):
     """md5 of ``name`` in the Zenodo record, from the REST API; None if unavailable."""
-    m = re.search(r"/records?/(\d+)", zenodo_url) or re.search(r"zenodo\.(\d+)", zenodo_url)
-    if not m:
-        return None
-    try:
-        r = requests.get(f"https://zenodo.org/api/records/{m.group(1)}", timeout=15)
-        r.raise_for_status()
-        for f in r.json().get("files", []):
-            if f.get("key") == name or f.get("filename") == name:
-                ck = str(f.get("checksum", ""))
-                return ck.split(":", 1)[1] if ck.startswith("md5:") else None
-    except (requests.exceptions.RequestException, ValueError, KeyError, TypeError):
-        return None
-    return None
+    return _zenodo.zenodo_md5(zenodo_url, name)
 
 
 _DRIVE = re.compile(r"^[A-Za-z]:")
@@ -333,6 +306,52 @@ def _update_store(feat: Path) -> None:
         print("\tnewer drivers, or run den_apx.update_feat() later.")
 
 
+def _install_store(feat: Path, force: bool, archive_store: Path | None = None) -> None:
+    """Obtain the driver-feature store ``feat`` if it is missing (or ``force``).
+
+    1. :func:`apx_feat.download_feat` from the Zenodo record (``force``: the
+       old store is saved as ``<store>.bak``);
+    2. if that fails, the archive's ``apx_feat.hdf`` (older archives, or
+       ``setup(archive=...)`` with an archive that carries one);
+    3. else a hint: the store is built on first use.
+
+    Failures are reported, never raised (the model installation stands).
+    """
+    if feat.exists() and not force:
+        if archive_store is not None and archive_store.is_file():
+            print(f"Keeping the existing driver-feature store {feat} "
+                  f"(setup(force=True) replaces it).")
+        return
+    try:
+        _af.download_feat(path=feat, force=force)
+        return
+    except Exception as err:            # noqa: BLE001 - fall back below
+        print(f"Could not download the driver-feature store from Zenodo "
+              f"({type(err).__name__}: {err}).")
+    if archive_store is not None and archive_store.is_file():
+        lock = _af._lock_path(feat)
+        if not _af._acquire_lock(lock):
+            print(f"{feat} is being written by another process ({_af._lock_owner(lock)}); "
+                  f"not installing the archive's store.")
+            return
+        try:
+            feat.parent.mkdir(parents=True, exist_ok=True)
+            if feat.exists():
+                bak = feat.with_name(feat.name + ".bak")
+                os.replace(feat, bak)
+                shutil.move(str(archive_store), str(feat))
+                print(f"Replaced the driver-feature store {feat} by the archive's "
+                      f"(previous one saved as {bak})")
+            else:
+                shutil.move(str(archive_store), str(feat))
+                print(f"Installed the driver-feature store {feat} (from the archive)")
+        finally:
+            _af._release_lock(lock)
+    elif not feat.exists():
+        print(f"No driver-feature store {feat}: it is downloaded or built from "
+              f"OMNI2/Kyoto/CelesTrak on first use (or run den_apx.build_feat()).")
+
+
 def _download(url: str, dest: Path, record: str | None, name: str) -> None:
     """Download ``url`` to ``dest`` via ``dest.part``; a 404 raises FileNotFoundError."""
     part = dest.with_name(dest.name + ".part")
@@ -368,13 +387,21 @@ def setup(horizons=None, force=False, archive=None, keep_archive=False):
         unless ``force``.
     force : bool
         Re-install even if the requested horizons are present; replace the
-        whole model folder (dropping other horizons) and replace an existing
-        feature store by the archive's (the old one is kept as ``apx_feat.hdf.bak``).
+        whole model folder (dropping other horizons) and download the
+        feature store again (the old one is kept as ``apx_feat.hdf.bak``).
     archive : str or Path, optional
         A local ``apx_model.tar.gz`` or a URL to use instead of the Zenodo
         record (offline installs, or before the archive is on Zenodo).
     keep_archive : bool
         Keep a downloaded archive (``data_dir/apx_model.tar.gz``); default delete it.
+
+    Driver-feature store: if ``data_dir/apx_feat.hdf`` does not exist (or
+    ``force``), it is downloaded from the Zenodo record, where it is a file
+    of its own (:func:`apx_feat.download_feat`); if that fails and the
+    archive carries an ``apx_feat.hdf`` (older archives), that one is
+    installed; otherwise it is downloaded or built on first use. An
+    existing store is then updated (:func:`apx_feat.update_feat`; a failure
+    is reported, not raised).
 
     Every file is checked against the archive's SHA256SUMS (and a Zenodo
     download against the record's md5, when the Zenodo API answers) before
@@ -385,9 +412,7 @@ def setup(horizons=None, force=False, archive=None, keep_archive=False):
     SHA256SUMS if the Zenodo API does not answer).
 
     If the requested horizons are installed and only the driver-feature store
-    is missing, nothing is downloaded (unless ``force``): the store is built
-    from OMNI2/Kyoto/CelesTrak by ``den_apx.build_feat()`` or on the first
-    prediction.
+    is missing, only the store is downloaded (not the model archive).
     """
     c = mltdm.c_dat
     hz = _check_horizons(horizons)
@@ -409,13 +434,14 @@ def setup(horizons=None, force=False, archive=None, keep_archive=False):
             return
         if archive is None or _is_url(archive):
             print(f"den_apx model ({', '.join(_hdir(h) for h in hz)}) already installed in {mdir}; "
-                  f"nothing to download.")
-            print(f"The driver-feature store {feat} is missing: it is built from OMNI2/Kyoto/CelesTrak")
-            print("by den_apx.build_feat(), or automatically on the first prediction.")
-            print("(setup(force=True) re-installs the archive, with its prebuilt store.)")
+                  f"no model download needed.")
+            print(f"The driver-feature store {feat} is missing; downloading only the store.")
+            _install_store(feat, False)
+            if feat.is_file():
+                _update_store(feat)
             print("Setup Complete")
             return
-        # a local archive: install from it (it provides the prebuilt store)
+        # a local archive: install from it (an older archive may carry a prebuilt store)
 
     # ── get the archive ─────────────────────────────────────────────────────
     downloaded = None
@@ -482,20 +508,7 @@ def setup(horizons=None, force=False, archive=None, keep_archive=False):
         _am.clear_cache()
         print(f"Installed {', '.join(_hdir(h) for h in sorted(set(hz) | set(keep_old)))} in {mdir}")
 
-        src_feat = tmp / _FEAT_NAME
-        if src_feat.is_file():
-            if not feat.exists():
-                feat.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(src_feat), str(feat))
-                print(f"Installed the driver-feature store {feat}")
-            elif force:
-                bak = feat.with_name(feat.name + ".bak")
-                os.replace(feat, bak)
-                shutil.move(str(src_feat), str(feat))
-                print(f"Replaced the driver-feature store {feat} (previous one saved as {bak})")
-            else:
-                print(f"Keeping the existing driver-feature store {feat} "
-                      f"(setup(force=True) replaces it by the archive's).")
+        _install_store(feat, force, tmp / _FEAT_NAME)
         ok = True
     except _BadArchive:
         bad = True
@@ -523,7 +536,4 @@ def setup(horizons=None, force=False, archive=None, keep_archive=False):
 
     if feat.is_file():
         _update_store(feat)
-    else:
-        print(f"No driver-feature store {feat}: it is built from OMNI2/Kyoto/CelesTrak on first "
-              f"use (or run den_apx.build_feat()).")
     print("Setup Complete")

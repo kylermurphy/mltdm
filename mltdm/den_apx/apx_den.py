@@ -248,7 +248,8 @@ class apx_den:
         Let :func:`apx_feat.load_feat` update the store when a request goes
         beyond its coverage (network; failed updates warn and the existing
         store is used). False: use the store as it is -- but a *missing*
-        store is still built (a network download, as ``load_feat``).
+        store is still obtained, as in ``load_feat``: downloaded from Zenodo
+        (``download_feat``), else built from OMNI2/Kyoto/CelesTrak (network).
 
     Models are loaded lazily, once per horizon.
 

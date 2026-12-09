@@ -4,6 +4,7 @@ Offline except ``test_features_for_vs_golden_local_omni2`` (slow), which reads
 local OMNI2 files (D:/data/OMNI/YEARLY_1HOUR or $MLTDM_OMNI2_DIR).
 """
 import os
+import shutil
 import time
 from pathlib import Path
 
@@ -349,6 +350,11 @@ def world(monkeypatch):
     monkeypatch.setattr(af, "_utcnow", lambda: pd.Timestamp("2021-06-01"))
     monkeypatch.setattr(af, "_last_failed_update", {})
     monkeypatch.setattr(af, "_sleep", lambda s: None)
+
+    def store_404(path=None, force=False):              # the store is not on Zenodo
+        w.calls.append(("download_feat", path))
+        raise FileNotFoundError("apx_feat.hdf is not in the Zenodo record (HTTP 404; simulated)")
+    monkeypatch.setattr(af, "download_feat", store_404)
     return w
 
 
@@ -367,10 +373,35 @@ def read(path):
     return rd, rf, drv, meta
 
 
-def assert_stores_equal(p1, p2):
+SPLICE_TOL = 1e-5
+
+
+def assert_drivers_close(a, b, tol=SPLICE_TOL):
+    """Driver tables: same index, columns, NaN pattern, flags, sources and f107_T;
+    float columns equal within ``tol`` (spliced rows: EWMA warm-up of WARMUP days)."""
+    assert list(a.columns) == list(b.columns)
+    assert a.index.equals(b.index)
+    fc = [c for c in a.columns if a[c].dtype.kind == "f"]
+    x, y = a[fc].to_numpy(float), b[fc].to_numpy(float)
+    np.testing.assert_array_equal(np.isnan(x), np.isnan(y))
+    np.testing.assert_allclose(x, y, atol=tol, rtol=0)
+    assert_frames_equal(a.drop(columns=fc), b.drop(columns=fc))
+
+
+def assert_stores_equal(p1, p2, tol=SPLICE_TOL):
+    """Raw tables identical; drivers equal within ``tol`` (``tol=0``: identical).
+
+    An update splices the drivers (rows from the first changed raw value on
+    are recomputed with a 365-day warm-up), so its float columns may differ
+    from a single build by float32 rounding of the 13-day F10.7 EWMA (<= 1e-5).
+    """
     a, b = read(p1), read(p2)
-    for x, y in zip(a[:3], b[:3]):
-        assert_frames_equal(x, y)
+    assert_frames_equal(a[0], b[0])
+    assert_frames_equal(a[1], b[1])
+    if tol == 0:
+        assert_frames_equal(a[2], b[2])
+    else:
+        assert_drivers_close(a[2], b[2], tol)
 
 
 def test_build(world, tmp_path):
@@ -973,3 +1004,311 @@ def test_tz_aware_and_now_edates(world, tmp_path, monkeypatch):
     set_now(monkeypatch, "2021-01-01 05:30")
     assert af._naive_utc(["Today", "NOW"]).tolist() == [pd.Timestamp("2021-01-01"),
                                                          pd.Timestamp("2021-01-01 05:30")]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# splice-based driver recompute in update_feat
+# ─────────────────────────────────────────────────────────────────────────────
+def check_splice(p, drv0, counts):
+    """The updated drivers equal a full recompute (1e-5) and, for T < T_c, the stored rows
+    bit for bit (which also equal the full recompute exactly)."""
+    assert counts["recompute"]["mode"] == "splice", counts["recompute"]
+    rd, rf, drv, meta = read(p)
+    full = af.drivers_from_raw(rd, rf)
+    assert_drivers_close(drv, full)
+    tc = pd.Timestamp(counts["recompute"]["from"])
+    old = drv0[drv0.index < tc]
+    assert len(old) > 0
+    assert_frames_equal(drv[drv.index < tc], old)
+    assert_frames_equal(full[full.index < tc], old)
+    t_nrt = af._first_nrt(rd, rf)
+    want = (drv.index >= t_nrt) if t_nrt is not None else np.zeros(len(drv), bool)
+    assert (drv["prelim"].to_numpy() == want).all()
+    assert meta["n_prelim"] == int(drv["prelim"].sum())
+    return tc, drv, full
+
+
+def test_splice_prelim_replacement(world, tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    t2 = "2020-12-31 23:00"
+    af.build_feat(SD, t2, path=p)
+    drv0 = read(p)[2]
+    world.omni_end_dst = pd.Timestamp("2020-10-31 23:00")
+    world.omni_end_f107 = pd.Timestamp("2020-10-31")
+    set_now(monkeypatch, pd.Timestamp("2021-06-01") + af.OMNI2_MIN_INTERVAL)
+    c = af.update_feat(t2, path=p)
+    tc, drv, _ = check_splice(p, drv0, c)
+    # first replaced value: CelesTrak F10.7 of 2020-06-30 (available 22:00)
+    assert tc == pd.Timestamp("2020-06-30 22:00")
+    assert drv.index[drv["prelim"]].min() == pd.Timestamp("2020-11-01 01:00")
+    assert c["raw_dst"]["replaced"] > 0
+
+
+def test_splice_kyoto_rt_append(world, tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-12-15 23:00", path=p)
+    drv0 = read(p)[2]
+    c = af.update_feat("2020-12-31 23:00", path=p)
+    tc, drv, _ = check_splice(p, drv0, c)
+    assert tc == pd.Timestamp("2020-12-16 01:00")              # first new Dst hour + 1 h
+    assert c["raw_dst"]["added"] == 16 * 24 and c["raw_dst"]["replaced"] == 0
+    assert c["drivers"]["changed"] == 0 and c["drivers"]["added"] == 16 * 24
+    assert_frames_equal(drv.loc[drv0.index], drv0)            # every stored row untouched
+
+
+def test_splice_omni2_revision_deep_in_previous_year(world, tmp_path, monkeypatch):
+    world.omni_end_dst = pd.Timestamp("2021-03-31 23:00")
+    world.omni_end_f107 = pd.Timestamp("2021-03-31")
+    p, pfull = tmp_path / "s.hdf", tmp_path / "full.hdf"
+    t2 = "2021-03-31 23:00"
+    af.build_feat(SD, t2, path=p)
+    af.build_feat(SD, t2, path=pfull)
+    drv0 = read(p)[2]
+    trev = pd.Timestamp("2020-02-10 05:00")
+    world.revised = {trev: world.dst[trev] + 9.0}
+    set_now(monkeypatch, pd.Timestamp("2021-06-01") + af.OMNI2_MIN_INTERVAL)
+    c = af.update_feat(t2, path=p)
+    assert c["raw_dst"]["revised"] == 1
+    tc, drv, full = check_splice(p, drv0, c)
+    assert tc == trev + H
+    assert tc - af.WARMUP > pd.Timestamp(SD)                  # a real splice, not all rows
+    # the same update with full_recompute=True: identical to drivers_from_raw
+    c2 = af.update_feat(t2, path=pfull, full_recompute=True)
+    assert c2["recompute"]["mode"] == "full" and c2["recompute"]["reason"] == "full_recompute=True"
+    assert_frames_equal(read(pfull)[2], full)
+    assert_stores_equal(p, pfull)                              # spliced vs full: within 1e-5
+    # the revised hour changes the rows from it on
+    assert drv.loc[tc, "Dst"] == world.dst[trev] + 9.0 and drv0.loc[tc, "Dst"] == world.dst[trev]
+
+
+def test_splice_warmup_needed(world, tmp_path, monkeypatch):
+    """With a short warm-up the F10.7 EWMA differs from a full recompute: WARMUP matters."""
+    world.omni_end_dst = pd.Timestamp("2021-03-31 23:00")
+    world.omni_end_f107 = pd.Timestamp("2021-03-31")
+    p = tmp_path / "s.hdf"
+    t2 = "2021-03-31 23:00"
+    af.build_feat(SD, t2, path=p)
+    trev = pd.Timestamp("2020-02-10 05:00")
+    world.revised = {trev: world.dst[trev] + 9.0}
+    set_now(monkeypatch, pd.Timestamp("2021-06-01") + af.OMNI2_MIN_INTERVAL)
+    monkeypatch.setattr(af, "WARMUP", pd.Timedelta("20D"))
+    af.update_feat(t2, path=p)
+    rd, rf, drv, _ = read(p)
+    full = af.drivers_from_raw(rd, rf)
+    d = np.abs(drv["F107_ewm13D"].to_numpy(float) - full["F107_ewm13D"].to_numpy(float))
+    assert np.nanmax(d) > 1e-3
+
+
+def test_update_migration_full_recompute(world, tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-10-31 23:00", path=p)
+    rd, rf, drv, meta = read(p)
+    af._write_store(p, rd, rf, drv.drop(columns="f107_T"), meta)     # store from an older mltdm
+    c = af.update_feat("2020-12-31 23:00", path=p)
+    assert c["recompute"]["mode"] == "full" and "migration" in c["recompute"]["reason"]
+    rd, rf, drv, meta = read(p)
+    assert_frames_equal(drv, af.drivers_from_raw(rd, rf))
+    # settings recorded in meta differ -> full
+    meta["feature_settings"] = dict(meta["feature_settings"], f107_halflife="27D")
+    af._write_store(p, rd, rf, drv, meta)
+    c = af.update_feat("2021-01-31 23:00", path=p)
+    assert c["recompute"]["mode"] == "full" and "settings" in c["recompute"]["reason"]
+    assert read(p)[3]["feature_settings"]["f107_halflife"] == "13D"
+
+
+def test_update_no_change_rewrites_meta_only(world, tmp_path, monkeypatch, real_throttles):
+    p = tmp_path / "s.hdf"
+    t0 = pd.Timestamp("2020-10-01 00:20")
+    set_now(monkeypatch, t0)
+    af.build_feat(SD, path=p)
+    before = read(p)
+
+    def no_full_write(*a, **k):
+        raise AssertionError("the data tables must not be rewritten")
+    monkeypatch.setattr(af, "_write_store", no_full_write)
+    set_now(monkeypatch, t0 + pd.Timedelta("30min"))               # same hour: nothing new
+    world.calls.clear()
+    c = af.update_feat(path=p)
+    assert srcs(world) == ["rt"]
+    assert c["recompute"]["mode"] == "none"
+    assert c["drivers"] == {"added": 0, "removed": 0, "changed": 0}
+    after = read(p)
+    for x, y in zip(before[:3], after[:3]):
+        assert_frames_equal(x, y)
+    m0, m1 = before[3], after[3]
+    assert m1["update_time"] == str(t0 + pd.Timedelta("30min")) != m0["update_time"]
+    assert m1["last_fetch"]["kyoto_rt"]["time"] == str(t0 + pd.Timedelta("30min"))
+    assert m1["last_fetch"]["omni2"] == m0["last_fetch"]["omni2"]       # throttle bookkeeping
+    assert m1["last_counts"]["recompute"]["mode"] == "none"
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["s.hdf"]
+    # the throttle still works from the rewritten meta
+    world.calls.clear()
+    set_now(monkeypatch, t0 + H)
+    monkeypatch.undo()
+    for name, f in (("_fetch_omni2", world.omni2), ("_fetch_kyoto_prov", world.prov),
+                    ("_fetch_kyoto_rt", world.rt), ("_fetch_f107_rt", world.cel)):
+        monkeypatch.setattr(af, name, f)
+    set_now(monkeypatch, t0 + 2 * H)
+    af.update_feat(path=p)
+    assert srcs(world) == ["rt"]
+
+
+def test_splice_repairs_inconsistent_prelim(world, tmp_path):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-12-31 23:00", path=p)
+    rd, rf, drv, meta = read(p)
+    tbad = pd.Timestamp("2020-02-01 05:00")
+    drv.loc[tbad, "prelim"] = True                         # not what the rule gives
+    af._write_store(p, rd, rf, drv, meta)
+    c = af.update_feat("2020-12-31 23:00", path=p)
+    assert c["recompute"] == {"mode": "splice", "from": str(tbad), "reason": None}
+    rd, rf, drv1, _ = read(p)
+    assert_drivers_close(drv1, af.drivers_from_raw(rd, rf))
+    assert not drv1.loc[tbad, "prelim"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# download_feat (the store as a separate Zenodo file; offline, faked)
+# ─────────────────────────────────────────────────────────────────────────────
+REAL_DOWNLOAD_FEAT = af.download_feat
+
+
+def _http_404():
+    import requests
+    r = requests.Response()
+    r.status_code = 404
+    return requests.exceptions.HTTPError("404 Client Error", response=r)
+
+
+@pytest.fixture
+def zen(world, tmp_path, monkeypatch):
+    """Real download_feat with a fake Zenodo record serving a store built in the world."""
+    import hashlib
+
+    import mltdm
+    monkeypatch.setattr(af, "download_feat", REAL_DOWNLOAD_FEAT)
+    monkeypatch.setitem(mltdm.c_dat, "zenodo", "https://zenodo.org/records/123/")
+    monkeypatch.setitem(mltdm.c_dat, "apx_feat", "apx_feat.hdf")
+    src_dir = tmp_path / "zenodo"
+    src_dir.mkdir()
+    z = type("Z", (), {})()
+    z.src = src_dir / "apx_feat.hdf"
+    af.build_feat(SD, "2020-10-31 23:00", path=z.src)
+    z.urls = []
+    z.world = world
+    z.md5 = hashlib.md5(z.src.read_bytes()).hexdigest()
+    z.serve = z.src
+
+    def fake_dl(url, filename):
+        z.urls.append(url)
+        part = Path(str(filename) + ".part")             # as mltdm.io.dl_file: .part + rename
+        shutil.copy(z.serve, part)
+        os.replace(part, filename)
+    monkeypatch.setattr(af.mio, "dl_file", fake_dl)
+    monkeypatch.setattr(af._zenodo, "zenodo_md5", lambda rec, name: z.md5)
+    world.calls.clear()
+    return z
+
+
+def test_download_feat_success(zen, tmp_path, capsys):
+    d = tmp_path / "data"
+    p = d / "s.hdf"
+    assert af.download_feat(path=p) == p
+    assert zen.urls == ["https://zenodo.org/records/123/files/apx_feat.hdf"]
+    assert p.read_bytes() == zen.src.read_bytes()
+    assert sorted(x.name for x in d.iterdir()) == ["s.hdf"]          # no tmp, part or lock
+    out = capsys.readouterr().out
+    assert "md5 matches" in out and "Installed the driver-feature store" in out
+    # existing store, not force: no download
+    af.download_feat(path=p)
+    assert len(zen.urls) == 1
+    # force: download again, the old store backed up
+    p.write_bytes(b"local store")
+    af.download_feat(path=p, force=True)
+    assert p.read_bytes() == zen.src.read_bytes()
+    assert (d / "s.hdf.bak").read_bytes() == b"local store"
+
+
+def test_download_feat_md5_mismatch_places_nothing(zen, tmp_path):
+    d = tmp_path / "data"
+    zen.md5 = "0" * 32
+    with pytest.raises(RuntimeError, match="md5"):
+        af.download_feat(path=d / "s.hdf")
+    assert sorted(x.name for x in d.iterdir()) == []
+    # force over an existing store: the store is untouched, no .bak written
+    (d / "s.hdf").write_bytes(b"local store")
+    with pytest.raises(RuntimeError, match="md5"):
+        af.download_feat(path=d / "s.hdf", force=True)
+    assert sorted(x.name for x in d.iterdir()) == ["s.hdf"]
+    assert (d / "s.hdf").read_bytes() == b"local store"
+
+
+def test_download_feat_invalid_file_places_nothing(zen, tmp_path, monkeypatch):
+    d = tmp_path / "data"
+    bad = tmp_path / "bad.hdf"
+    bad.write_bytes(b"<html>not a store</html>")
+    zen.serve = bad
+    monkeypatch.setattr(af._zenodo, "zenodo_md5", lambda rec, name: None)    # API unreachable
+    with pytest.raises(RuntimeError, match="not a valid den_apx driver store"):
+        af.download_feat(path=d / "s.hdf")
+    assert sorted(x.name for x in d.iterdir()) == []
+
+
+def test_download_feat_404(zen, tmp_path, monkeypatch):
+    def dl_404(url, filename):
+        raise _http_404()
+    monkeypatch.setattr(af.mio, "dl_file", dl_404)
+    with pytest.raises(FileNotFoundError, match=r"apx_feat.hdf is not in the Zenodo record "
+                                                r"https://zenodo.org/records/123/ \(HTTP 404"):
+        af.download_feat(path=tmp_path / "data" / "s.hdf")
+    assert sorted(x.name for x in (tmp_path / "data").iterdir()) == []
+
+
+def test_load_feat_404_falls_back_to_build(zen, tmp_path, monkeypatch, capsys):
+    def dl_404(url, filename):
+        raise _http_404()
+    monkeypatch.setattr(af.mio, "dl_file", dl_404)
+    monkeypatch.setattr(af, "DEFAULT_SDATE", SD)
+    p = tmp_path / "data" / "s.hdf"
+    tab, rep = af.load_feat("2020-12-01", "2020-12-02", update=False, path=p)
+    out = capsys.readouterr().out
+    assert "could not download the driver store (FileNotFoundError" in out and "Building" in out
+    assert rep["downloaded"] is False and rep["updated"] is True
+    assert ("omni2", pd.Timestamp(SD), pd.Timestamp("2021-06-01")) in zen.world.calls
+
+
+def test_load_feat_downloads_then_updates(zen, tmp_path, monkeypatch):
+    p = tmp_path / "data" / "s.hdf"
+    tab, rep = af.load_feat("2020-12-01", "2020-12-02", path=p)
+    assert rep["downloaded"] is True and rep["updated"] is True
+    assert zen.urls and rep["coverage_end"] == "2021-04-01 00:00:00"
+    _, _, drv, meta = read(p)
+    assert meta["last_counts"]["recompute"]["mode"] == "splice"
+    assert tab.index.max() == pd.Timestamp("2020-12-02")
+    # update=False with a missing store: downloaded, not updated
+    p2 = tmp_path / "data2" / "s.hdf"
+    _, rep = af.load_feat("2020-10-01", "2020-10-02", update=False, path=p2)
+    assert rep["downloaded"] is True and rep["updated"] is False
+    assert read(p2)[3]["coverage_end"] == read(zen.src)[3]["coverage_end"]
+
+
+def test_download_feat_respects_lock(zen, tmp_path, monkeypatch):
+    d = tmp_path / "data"
+    d.mkdir()
+    p = d / "s.hdf"
+    lock = af._lock_path(p)
+    lock.write_text("other process downloading")
+
+    def other_finishes(s):                  # the other process places the store meanwhile
+        shutil.copy(zen.src, p)
+    monkeypatch.setattr(af, "_sleep", other_finishes)
+    assert af.download_feat(path=p) == p
+    assert zen.urls == [] and lock.is_file()
+    # never released: TimeoutError after LOCK_WAIT, nothing placed
+    p.unlink()
+    monkeypatch.setattr(af, "_sleep", lambda s: None)
+    monkeypatch.setattr(af, "LOCK_WAIT", pd.Timedelta("-1s"))
+    with pytest.raises(TimeoutError, match="held by another process"):
+        af.download_feat(path=p)
+    assert not p.exists() and zen.urls == [] and lock.is_file()
+    lock.unlink()

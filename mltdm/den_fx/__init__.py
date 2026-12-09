@@ -10,7 +10,8 @@ from .setup import *
 
 # check for required files
 from mltdm.config import config
-c_dat = config().dat
+# the configuration loaded when mltdm was imported (mltdm.c_dat)
+from mltdm import c_dat
 
 r_f = []
 

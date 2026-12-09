@@ -139,5 +139,36 @@ def test_setup_downloads_and_verifies(tmp_path, monkeypatch):
     mdir = data / mltdm.c_dat.get("apx_model_dir", "apx_model")
     assert sorted(p.name for p in mdir.iterdir()) == ["VERSION.json", "h48"]
     assert json.loads((mdir / "VERSION.json").read_text())["model"] == "OH_sur"
-    assert (data / mltdm.c_dat.get("apx_feat", "apx_feat.hdf")).is_file() and len(calls) == 1
+    # the store is a separate Zenodo file (downloaded by setup; built on first use if absent)
+    feat = data / mltdm.c_dat.get("apx_feat", "apx_feat.hdf")
+    assert len(calls) == (1 if feat.is_file() else 0)
     assert not (data / name).exists()
+
+
+def test_download_feat_from_zenodo(tmp_path, monkeypatch):
+    """den_apx.download_feat() from the Zenodo record into a temporary folder.
+
+    Skipped while the record has no apx_feat.hdf (HTTP 404: a new Zenodo
+    version with the store as a separate file must be uploaded first).
+    """
+    import requests
+
+    from mltdm.den_apx import apx_feat as af
+
+    p = tmp_path / "apx_feat.hdf"
+    try:
+        af.download_feat(path=p)
+    except FileNotFoundError as err:
+        pytest.skip(f"store not (yet) on Zenodo: {err}")
+    except RuntimeError as err:
+        if "resolve the Zenodo record" in str(err) or "Resolving the Zenodo record" in str(err):
+            pytest.skip(str(err))
+        raise
+    except requests.exceptions.RequestException as err:
+        pytest.skip(f"Zenodo unreachable ({type(err).__name__})")
+    meta = af.read_meta(p)
+    assert pd.Timestamp(meta["coverage_start"]) <= pd.Timestamp("1995-01-02")
+    assert pd.Timestamp(meta["coverage_end"]) >= pd.Timestamp("2026-11-01")
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["apx_feat.hdf"]
+    _, _, drv, _ = af._read_store(p)
+    assert list(drv.columns[:len(af.DRIVER_COLUMNS)]) == list(af.DRIVER_COLUMNS)

@@ -98,12 +98,19 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(af, "update_feat", lambda **kw: calls.append(kw) or {})
     arch_dir = tmp_path / "arch"
     arch_dir.mkdir()
+    dl_calls = []
+
+    def store_404(path=None, force=False):              # the store is not on Zenodo (yet)
+        dl_calls.append({"path": path, "force": force})
+        raise FileNotFoundError("apx_feat.hdf is not in the Zenodo record (HTTP 404; simulated)")
+    monkeypatch.setattr(af, "download_feat", store_404)
 
     class E:
         pass
     e = E()
     e.data, e.mdir, e.feat, e.calls, e.arch_dir = data, data / "apx_model", data / "apx_feat.hdf", \
         calls, arch_dir
+    e.dl_calls = dl_calls
     return e
 
 
@@ -543,16 +550,92 @@ def test_unresolved_doi_is_resolved(env, zen, monkeypatch):
         den_apx.setup(horizons=[0], force=True)
 
 
-def test_store_only_missing_no_download(env, monkeypatch, capsys):
+def test_store_only_missing_no_model_download(env, monkeypatch, capsys):
+    """Models complete, store missing: only the store is downloaded (here: 404 -> hint)."""
     den_apx.setup(horizons=[0], archive=make_archive(env.arch_dir, horizons=(0,), feat=False))
     capsys.readouterr()
+    n_dl = len(env.dl_calls)
 
     def boom(*a, **k):
-        raise AssertionError("must not download/extract")
+        raise AssertionError("must not download/extract the model archive")
     monkeypatch.setattr(su, "dl_file", boom)
     monkeypatch.setattr(su, "_extract", boom)
     before = _tree(env.data)
     den_apx.setup(horizons=[0])
     out = capsys.readouterr().out
-    assert "nothing to download" in out and "build_feat()" in out and "Setup Complete" in out
+    assert "no model download needed" in out and "downloading only the store" in out
+    assert "HTTP 404" in out and "build_feat()" in out and "Setup Complete" in out
+    assert len(env.dl_calls) == n_dl + 1 and env.dl_calls[-1]["path"] == env.feat
     assert _tree(env.data) == before and env.calls == []
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# the store as a separate Zenodo file
+# ─────────────────────────────────────────────────────────────────────────────
+def _fake_store_download(env, monkeypatch, seed=7):
+    """download_feat stub that installs a synthetic store (as a successful Zenodo download)."""
+    src = _make_store(env.arch_dir / f"zenodo_store_{seed}.hdf", seed)
+
+    def dl(path=None, force=False):
+        env.dl_calls.append({"path": path, "force": force})
+        path = Path(path)
+        if path.exists() and force:
+            shutil.copy2(path, path.with_name(path.name + ".bak"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(src, path)
+        return path
+    monkeypatch.setattr(af, "download_feat", dl)
+    return src
+
+
+def test_store_only_path_downloads_store(env, monkeypatch, capsys):
+    den_apx.setup(horizons=[0], archive=make_archive(env.arch_dir, horizons=(0,), feat=False))
+    assert not env.feat.exists()
+    src = _fake_store_download(env, monkeypatch)
+
+    def boom(*a, **k):
+        raise AssertionError("must not download/extract the model archive")
+    monkeypatch.setattr(su, "dl_file", boom)
+    monkeypatch.setattr(su, "_extract", boom)
+    monkeypatch.setattr(su, "_record_url", boom)
+    capsys.readouterr()
+    den_apx.setup(horizons=[0])
+    assert _sha(env.feat) == _sha(src)
+    assert len(env.calls) == 1 and env.calls[0]["path"] == env.feat      # then updated
+    assert "downloading only the store" in capsys.readouterr().out
+    # complete: nothing more to do
+    n = len(env.dl_calls)
+    den_apx.setup(horizons=[0])
+    assert len(env.dl_calls) == n and "already installed" in capsys.readouterr().out
+
+
+def test_zenodo_store_preferred_over_archive_store(env, monkeypatch, capsys):
+    src = _fake_store_download(env, monkeypatch)
+    den_apx.setup(horizons=[0], archive=make_archive(env.arch_dir, horizons=(0,), feat=True))
+    assert _sha(env.feat) == _sha(src)                     # Zenodo copy, not the archive's
+    assert len(env.dl_calls) == 1 and env.dl_calls[0]["force"] is False
+    # force: downloaded again, the old store backed up
+    env.feat.write_bytes(b"local store")
+    den_apx.setup(horizons=[0], archive=make_archive(env.arch_dir, horizons=(0,), name="b.tar.gz"),
+                  force=True)
+    assert env.dl_calls[-1]["force"] is True and _sha(env.feat) == _sha(src)
+    assert env.feat.with_name("apx_feat.hdf.bak").read_bytes() == b"local store"
+
+
+def test_archive_store_fallback_when_download_fails(env, capsys):
+    """Backward compatibility: an archive with apx_feat.hdf, store not on Zenodo (404)."""
+    den_apx.setup(horizons=[0], archive=make_archive(env.arch_dir, horizons=(0,), feat=True))
+    out = capsys.readouterr().out
+    assert "HTTP 404" in out and "Installed the driver-feature store" in out and "from the archive" in out
+    assert _sha(env.feat) == _sha(env.arch_dir / "stage_apx_model.tar.gz" / "apx_feat.hdf")
+    assert len(env.dl_calls) == 1
+
+
+def test_archive_store_respects_lock(env, capsys):
+    env.data.mkdir(parents=True)
+    lock = af._lock_path(env.feat)
+    lock.write_text("other process")
+    den_apx.setup(horizons=[0], archive=make_archive(env.arch_dir, horizons=(0,), feat=True))
+    assert not env.feat.exists() and lock.is_file()
+    assert "being written by another process" in capsys.readouterr().out
+    lock.unlink()

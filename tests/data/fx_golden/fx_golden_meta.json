@@ -1,0 +1,208 @@
+{
+ "predict_columns": {
+  "mlt_N": [
+   "1300_02",
+   "43000_09",
+   "85550_13",
+   "94400_18",
+   "SYM_H index",
+   "SatLat",
+   "cos_SatMagLT",
+   "sin_SatMagLT"
+  ],
+  "mlt_S": [
+   "1300_02",
+   "43000_09",
+   "85550_13",
+   "94400_18",
+   "SYM_H index",
+   "SatLat",
+   "cos_SatMagLT",
+   "sin_SatMagLT"
+  ],
+  "mlt_N_AE": [
+   "1300_02",
+   "43000_09",
+   "85550_13",
+   "94400_18",
+   "SYM_H index",
+   "AE",
+   "SatLat",
+   "cos_SatMagLT",
+   "sin_SatMagLT"
+  ],
+  "geo": [
+   "1300_02",
+   "43000_09",
+   "85550_13",
+   "94400_18",
+   "SYM_H index",
+   "SatLat",
+   "cos_SatMagLT",
+   "sin_SatMagLT"
+  ],
+  "orb": [
+   "1300_02",
+   "43000_09",
+   "85550_13",
+   "94400_18",
+   "SYM_H index",
+   "SatLat",
+   "cos_SatMagLT",
+   "sin_SatMagLT"
+  ]
+ },
+ "dtypes": {
+  "grid_N": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "grid_S": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "grid_series": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "geo_grid": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "mlt_N": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "mlt_N_X": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "mlt_S": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "mlt_S_X": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "mlt_N_AE": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "mlt_N_AE_X": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "geo": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "geo_X": [
+   "object",
+   "object",
+   "object",
+   "object",
+   "object",
+   "float64",
+   "float64",
+   "float64"
+  ],
+  "orb": [
+   "datetime64[ns]",
+   "float64",
+   "float64",
+   "float64",
+   "float64",
+   "float64",
+   "float64",
+   "float64",
+   "float64",
+   "float64",
+   "float64",
+   "float64",
+   "float64"
+  ]
+ }
+}
