@@ -4,6 +4,7 @@ Offline except ``test_features_for_vs_golden_local_omni2`` (slow), which reads
 local OMNI2 files (D:/data/OMNI/YEARLY_1HOUR or $MLTDM_OMNI2_DIR).
 """
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -293,13 +294,19 @@ class World:
         self.rt_end = pd.Timestamp("2021-03-31 23:00")
         self.cel_end = pd.Timestamp("2021-03-31")
         self.revised = {}               # OMNI2 Dst revisions {time: value}
+        self.missing_years = set()      # OMNI2 yearly files not available (404)
+        self.rt_missing = set()         # Kyoto real-time months not available, "YYYY-MM"
+        self.omni_down = False          # OMNI2 server unreachable
         self.calls = []
 
     def omni2(self, sdate, edate, local_dir=None):
         self.calls.append(("omni2", pd.Timestamp(sdate), pd.Timestamp(edate)))
+        if self.omni_down:
+            raise RuntimeError("Could not reach SPDF (simulated)")
         # yearly files: whole years are streamed, then clipped like omni2_hourly
         s, e = pd.Timestamp(sdate), pd.Timestamp(edate)
         h = self.hours[(self.hours >= s) & (self.hours <= e)]
+        h = h[~h.year.isin(list(self.missing_years))]
         dst = self.dst.reindex(h).copy()
         for k, v in self.revised.items():
             if k in dst.index:
@@ -322,6 +329,7 @@ class World:
         self.calls.append(("rt", pd.Timestamp(sdate), pd.Timestamp(edate)))
         h = self.hours[(self.hours >= max(pd.Timestamp(sdate), self.rt_start))
                        & (self.hours <= min(pd.Timestamp(edate), self.rt_end))]
+        h = h[~h.strftime("%Y-%m").isin(list(self.rt_missing))]
         return pd.DataFrame({"DateTime": h, "Dst": self.dst.reindex(h).to_numpy() + self.rt_offset})
 
     def cel(self, sdate, edate):
@@ -339,7 +347,16 @@ def world(monkeypatch):
     monkeypatch.setattr(af, "_fetch_kyoto_rt", w.rt)
     monkeypatch.setattr(af, "_fetch_f107_rt", w.cel)
     monkeypatch.setattr(af, "_utcnow", lambda: pd.Timestamp("2021-06-01"))
+    monkeypatch.setattr(af, "_last_failed_update", {})
+    monkeypatch.setattr(af, "_sleep", lambda s: None)
     return w
+
+
+@pytest.fixture
+def real_throttles():
+    assert af.OMNI2_MIN_INTERVAL == pd.Timedelta("6h") and af.OMNI2_RETRY_INTERVAL == H
+    assert af.KYOTO_PROV_MIN_INTERVAL == pd.Timedelta("6h")
+    assert af.CELESTRAK_MIN_INTERVAL == pd.Timedelta("3h")
 
 
 SD = "2018-06-01"
@@ -419,7 +436,7 @@ def test_build_then_update_equals_single_build(world, tmp_path, t1):
     assert_stores_equal(p1, p2)
 
 
-def test_update_replaces_prelim_and_picks_up_revisions(world, tmp_path):
+def test_update_replaces_prelim_and_picks_up_revisions(world, tmp_path, monkeypatch):
     p, pref = tmp_path / "s.hdf", tmp_path / "ref.hdf"
     t2 = "2020-12-31 23:00"
     af.build_feat(SD, t2, path=p)
@@ -434,6 +451,7 @@ def test_update_replaces_prelim_and_picks_up_revisions(world, tmp_path):
     trev = pd.Timestamp("2020-03-15 12:00")
     world.revised = {trev: world.dst[trev] + 7.0}
     world.calls.clear()
+    set_now(monkeypatch, pd.Timestamp("2021-06-01") + af.OMNI2_MIN_INTERVAL)   # past the throttle
     counts = af.update_feat(t2, path=p)
     assert ("omni2", pd.Timestamp("2019-01-01"), pd.Timestamp(t2)) in world.calls
 
@@ -582,3 +600,376 @@ def test_update_with_earlier_edate_does_not_truncate(world, tmp_path):
     assert c["raw_dst"]["removed"] == 0 and c["drivers"]["removed"] == 0
     for x, y in zip(before[:3], read(p)[:3]):
         assert_frames_equal(x, y)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# robustness: source failures, no silent data loss
+# ─────────────────────────────────────────────────────────────────────────────
+def set_now(monkeypatch, t):
+    monkeypatch.setattr(af, "_utcnow", lambda: pd.Timestamp(t))
+
+
+def test_omni2_failure_during_update_is_not_fatal(world, tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-12-31 23:00", path=p)
+    rd0, rf0, _, meta0 = read(p)
+    assert meta0["omni2_ok"] is True and meta0["last_omni2_fetch"] is not None
+    world.omni_down = True
+    with pytest.warns(UserWarning, match="omni2.*simulated"):
+        af.update_feat("2021-02-28 23:00", path=p)
+    rd, rf, drv, meta = read(p)
+    # OMNI2 values kept, store extended from the near-real-time sources
+    o0 = rd0[rd0["src"] == "omni2"].reset_index(drop=True)
+    assert_frames_equal(rd[rd["src"] == "omni2"].reset_index(drop=True), o0)
+    assert rd["DateTime"].max() == pd.Timestamp("2021-02-28 23:00")
+    assert (rd.loc[rd["DateTime"] > world.omni_end_dst, "src"] == "kyoto_rt").all()
+    assert rf["Date"].max() == pd.Timestamp("2021-02-28")
+    assert meta["omni2_ok"] is False and "simulated" in meta["last_omni2_error"]
+    assert meta["last_omni2_fetch"] == meta0["last_omni2_fetch"]
+    _, rep = af.load_feat("2021-01-01", "2021-01-02", update=False, path=p)
+    assert rep["omni2_ok"] is False and "simulated" in rep["last_omni2_error"]
+    # OMNI2 back with more data: prelim values replaced, = a build from the final data
+    # (the failed fetch is retried after OMNI2_RETRY_INTERVAL)
+    set_now(monkeypatch, pd.Timestamp("2021-06-01") + af.OMNI2_RETRY_INTERVAL)
+    world.omni_down = False
+    world.omni_end_dst = pd.Timestamp("2020-10-31 23:00")
+    world.omni_end_f107 = pd.Timestamp("2020-10-31")
+    af.update_feat("2021-02-28 23:00", path=p)
+    assert read(p)[3]["omni2_ok"] is True
+    af.build_feat(SD, "2021-02-28 23:00", path=tmp_path / "ref.hdf")
+    assert_stores_equal(p, tmp_path / "ref.hdf")
+
+
+def test_omni2_failure_in_build_raises(world, tmp_path):
+    world.omni_down = True
+    with pytest.raises(RuntimeError, match="simulated"):
+        af.build_feat(SD, "2020-12-31 23:00", path=tmp_path / "s.hdf")
+    assert sorted(x.name for x in tmp_path.iterdir()) == []         # no store, no lock
+
+
+def test_missing_omni2_year_keeps_rows(world, tmp_path):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-12-31 23:00", path=p)
+    rd0, rf0, _, _ = read(p)
+    world.missing_years = {2019}
+    trev = pd.Timestamp("2020-03-15 12:00")
+    world.revised = {trev: world.dst[trev] + 7.0}
+    world.calls.clear()
+    c = af.update_feat("2020-12-31 23:00", path=p, force=True)
+    assert world.calls[0][:2] == ("omni2", pd.Timestamp("2019-01-01"))
+    rd, rf, _, _ = read(p)
+    y0 = rd0[rd0["DateTime"].dt.year == 2019].reset_index(drop=True)
+    assert len(y0) == 8760
+    assert_frames_equal(rd[rd["DateTime"].dt.year == 2019].reset_index(drop=True), y0)
+    assert_frames_equal(rf[rf["Date"].dt.year == 2019].reset_index(drop=True),
+                        rf0[rf0["Date"].dt.year == 2019].reset_index(drop=True))
+    assert c["raw_dst"]["removed"] == 0 and c["raw_f107"]["removed"] == 0
+    assert c["raw_dst"]["revised"] == 1                             # 2020 still applied
+    assert rd.set_index("DateTime").loc[trev, "Dst"] == world.dst[trev] + 7.0
+
+
+def test_missing_kyoto_month_keeps_rows(world, tmp_path):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-12-31 23:00", path=p)
+    rd0 = read(p)[0].set_index("DateTime")
+    world.rt_missing = {"2020-09"}
+    world.rt_offset = 5.0                                           # real-time values revised
+    c = af.update_feat("2020-12-31 23:00", path=p)
+    rd = read(p)[0].set_index("DateTime")
+    assert c["raw_dst"]["removed"] == 0
+    sep = rd0.loc["2020-09"]
+    assert len(sep) == 30 * 24 and (sep["src"] == "kyoto_rt").all()
+    assert (rd.loc["2020-09", "Dst"] == sep["Dst"]).all()          # kept
+    t = pd.Timestamp("2020-10-05 03:00")
+    assert rd.loc[t, "Dst"] == world.dst[t] + 5.0                   # other months revised
+    t = pd.Timestamp("2020-08-05 03:00")
+    assert rd.loc[t, "Dst"] == world.dst[t] + 5.0
+
+
+def test_kyoto_rt_last_two_months_keeps_older(world, tmp_path):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-12-31 23:00", path=p)
+    rd0 = read(p)[0].set_index("DateTime")
+    world.rt_start = pd.Timestamp("2020-11-01")
+    world.rt_offset = 5.0
+    c = af.update_feat("2020-12-31 23:00", path=p)
+    rd = read(p)[0].set_index("DateTime")
+    assert c["raw_dst"]["removed"] == 0
+    assert (rd.loc["2020-07":"2020-10", "Dst"] == rd0.loc["2020-07":"2020-10", "Dst"]).all()
+    t = pd.Timestamp("2020-12-05 03:00")
+    assert rd.loc[t, "Dst"] == world.dst[t] + 5.0
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# robustness: store writes, lock, reads
+# ─────────────────────────────────────────────────────────────────────────────
+def test_replace_permission_error_retried(world, tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    orig = os.replace
+    n = {"fail": 3, "calls": 0}
+    sleeps = []
+
+    def flaky(a, b):
+        n["calls"] += 1
+        if n["calls"] <= n["fail"]:
+            raise PermissionError("in use (simulated)")
+        return orig(a, b)
+
+    monkeypatch.setattr(af.os, "replace", flaky)
+    monkeypatch.setattr(af, "_sleep", sleeps.append)
+    af.build_feat(SD, "2020-10-31 23:00", path=p)
+    assert p.is_file() and n["calls"] == 4 and len(sleeps) == 3
+    assert all(0.3 <= s <= 1.0 for s in sleeps)
+    # always failing: a clear error after REPLACE_TRIES attempts, old store and no tmp left
+    before = read(p)[3]
+    n.update(fail=10 ** 6, calls=0)
+    with pytest.raises(PermissionError, match="another process"):
+        af.update_feat("2020-12-31 23:00", path=p)
+    assert n["calls"] == af.REPLACE_TRIES
+    assert read(p)[3] == before
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["s.hdf"]
+
+
+def test_load_feat_update_failure_uses_store(world, tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-12-31 23:00", path=p)
+    meta0 = read(p)[3]
+    # 1) the update raises (any exception)
+    calls = []
+
+    def boom(*a, **k):
+        calls.append(1)
+        raise ConnectionError("network down (simulated)")
+
+    monkeypatch.setattr(af, "update_feat", boom)
+    with pytest.warns(UserWarning, match="failed.*simulated"):
+        tab, rep = af.load_feat("2020-12-30", "2021-01-05", path=p)
+    assert rep["updated"] is False and "simulated" in rep["update_error"]
+    assert tab.index.max() == pd.Timestamp(meta0["coverage_end"])
+    # within UPDATE_MIN_INTERVAL of the failure: no new attempt
+    _, rep = af.load_feat("2020-12-30", "2021-01-05", path=p)
+    assert len(calls) == 1 and rep["update_error"] is None
+    set_now(monkeypatch, pd.Timestamp("2021-06-01") + af.UPDATE_MIN_INTERVAL + H)
+    with pytest.warns(UserWarning, match="failed"):
+        af.load_feat("2020-12-30", "2021-01-05", path=p)
+    assert len(calls) == 2
+    # 2) a real update whose os.replace keeps failing (file in use)
+    monkeypatch.undo()
+    w = World()
+    for name, f in (("_fetch_omni2", w.omni2), ("_fetch_kyoto_prov", w.prov),
+                    ("_fetch_kyoto_rt", w.rt), ("_fetch_f107_rt", w.cel)):
+        monkeypatch.setattr(af, name, f)
+    set_now(monkeypatch, "2021-06-01")
+    monkeypatch.setattr(af, "_last_failed_update", {})
+    monkeypatch.setattr(af, "_sleep", lambda s: None)
+
+    def locked(a, b):
+        raise PermissionError("in use (simulated)")
+
+    monkeypatch.setattr(af.os, "replace", locked)
+    with pytest.warns(UserWarning, match="PermissionError"):
+        tab, rep = af.load_feat("2020-12-30", "2021-01-05", path=p)
+    assert tab.index.max() == pd.Timestamp(meta0["coverage_end"])
+    assert read(p)[3] == meta0
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["s.hdf"]
+
+
+def test_lock_held_update_skipped(world, tmp_path):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-10-31 23:00", path=p)
+    before = read(p)[3]
+    lock = af._lock_path(p)
+    lock.write_text("other process")
+    world.calls.clear()
+    c = af.update_feat("2020-12-31 23:00", path=p)
+    assert c["skipped"] and c["drivers"] == {"added": 0, "removed": 0, "changed": 0}
+    assert world.calls == [] and read(p)[3] == before and lock.is_file()
+    tab, rep = af.load_feat("2020-10-30", "2020-12-31", path=p)    # beyond coverage
+    assert rep["updated"] is False and rep["update_error"] is None
+    assert tab.index.max() == pd.Timestamp(before["coverage_end"])
+    lock.unlink()
+
+
+def test_stale_lock_ignored(world, tmp_path):
+    p = tmp_path / "s.hdf"
+    af.build_feat(SD, "2020-10-31 23:00", path=p)
+    lock = af._lock_path(p)
+    lock.write_text("crashed process")
+    old = time.time() - af.LOCK_STALE.total_seconds() - 60
+    os.utime(lock, (old, old))
+    c = af.update_feat("2020-12-31 23:00", path=p)
+    assert "skipped" not in c and c["drivers"]["added"] > 0
+    assert not lock.exists()
+
+
+def test_build_waits_for_lock(world, tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    ref = tmp_path / "ref.hdf"
+    af.build_feat(SD, "2020-10-31 23:00", path=ref)
+    lock = af._lock_path(p)
+    lock.write_text("other process building")
+    world.calls.clear()
+
+    def other_finishes(s):                  # the other process writes the store meanwhile
+        ref.replace(p)
+
+    monkeypatch.setattr(af, "_sleep", other_finishes)
+    assert af.build_feat(SD, "2020-10-31 23:00", path=p) == p
+    assert world.calls == [] and p.is_file() and lock.is_file()
+    # the lock is never released: give up after LOCK_WAIT, leave the other lock alone
+    monkeypatch.setattr(af, "_sleep", lambda s: None)
+    monkeypatch.setattr(af, "LOCK_WAIT", pd.Timedelta("-1s"))
+    lock2 = af._lock_path(tmp_path / "x.hdf")
+    lock2.write_text("other process")
+    with pytest.raises(TimeoutError, match="held by another process"):
+        af.build_feat(SD, "2020-10-31 23:00", path=tmp_path / "x.hdf")
+    assert lock2.is_file() and not (tmp_path / "x.hdf").exists()
+
+
+def test_stale_tmp_cleanup(world, tmp_path):
+    p = tmp_path / "s.hdf"
+    old_tmp, new_tmp = tmp_path / "s.hdf.abc.tmp", tmp_path / "s.hdf.def.tmp"
+    other = tmp_path / "t.hdf.abc.tmp"
+    for f in (old_tmp, new_tmp, other):
+        f.write_bytes(b"x")
+    old = time.time() - 2 * 3600
+    for f in (old_tmp, other):
+        os.utime(f, (old, old))
+    af.build_feat(SD, "2020-10-31 23:00", path=p)
+    assert sorted(x.name for x in tmp_path.iterdir()) == ["s.hdf", "s.hdf.def.tmp",
+                                                           "t.hdf.abc.tmp"]
+
+
+def test_corrupt_store_clear_error(world, tmp_path):
+    p = tmp_path / "s.hdf"
+    p.write_bytes(b"not an HDF5 file" * 100)
+    for f in (lambda: af.read_meta(p), lambda: af.update_feat(path=p),
+              lambda: af.load_feat("2020-01-01", "2020-01-02", update=False, path=p)):
+        with pytest.raises(RuntimeError, match=r"(?s)unreadable.*s\.hdf\.bak if present "
+                                               r"\(setup\(force=True\) creates one\) or run "
+                                               r"build_feat\(\)") as ei:
+            f()
+        assert ei.value.__cause__ is not None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# update frequency and times
+# ─────────────────────────────────────────────────────────────────────────────
+def test_future_edate_clamped_then_auto_update(world, tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    set_now(monkeypatch, "2020-10-01 00:00")
+    af.build_feat(SD, "2020-10-02 12:00", path=p)                  # edate in the future
+    assert read(p)[3]["edate"] == "2020-10-01 00:00:00"
+    set_now(monkeypatch, "2020-10-01 03:30")
+    tab, rep = af.load_feat("2020-09-30", "2020-10-01 03:30", path=p)
+    assert rep["updated"] is True and rep["coverage_end"] == "2020-10-01 03:00:00"
+
+
+def test_no_update_when_no_newer_hour(world, tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    set_now(monkeypatch, "2020-10-01 00:20")
+    af.build_feat(SD, path=p)
+    assert read(p)[3]["coverage_end"] == "2020-10-01 00:00:00"
+    calls = []
+    orig = af.update_feat
+    monkeypatch.setattr(af, "update_feat", lambda *a, **k: calls.append(1) or orig(*a, **k))
+    set_now(monkeypatch, "2020-10-01 00:55")                        # > 10 min, same hour
+    _, rep = af.load_feat("2020-09-30", "now", path=p)
+    assert calls == [] and rep["updated"] is False
+    set_now(monkeypatch, "2020-10-01 01:05")
+    _, rep = af.load_feat("2020-09-30", "now", path=p)
+    assert calls == [1] and rep["coverage_end"] == "2020-10-01 01:00:00"
+
+
+def srcs(world):
+    return [c[0] for c in world.calls]
+
+
+def test_per_source_throttle_and_force(world, tmp_path, monkeypatch, real_throttles):
+    p = tmp_path / "s.hdf"
+    t0 = pd.Timestamp("2020-10-01 00:00")
+    set_now(monkeypatch, t0)
+    af.build_feat(SD, path=p)                                       # has prelim rows
+    lf = read(p)[3]["last_fetch"]
+    assert set(lf) == {"omni2", "kyoto_prov", "kyoto_rt", "celestrak"}   # prov: empty, ok
+    world.calls.clear()
+    set_now(monkeypatch, t0 + H)
+    af.update_feat(path=p)
+    # prelim rows do not exempt OMNI2 from its 6 h throttle; Kyoto prov 6 h, CelesTrak 3 h
+    assert srcs(world) == ["rt"]
+    world.calls.clear()
+    set_now(monkeypatch, t0 + 4 * H)
+    af.update_feat(path=p)
+    assert srcs(world) == ["rt", "cel"]
+    world.calls.clear()
+    set_now(monkeypatch, t0 + 5 * H)
+    af.update_feat(path=p, force=True)
+    assert srcs(world) == ["omni2", "prov", "rt", "cel"]
+    world.calls.clear()
+    set_now(monkeypatch, t0 + 11 * H + pd.Timedelta("1min"))      # > 6 h after the forced fetch
+    af.update_feat(path=p)
+    assert srcs(world) == ["omni2", "prov", "rt", "cel"]
+
+
+def test_omni2_retry_after_failure(world, tmp_path, monkeypatch, real_throttles):
+    p = tmp_path / "s.hdf"
+    t0 = pd.Timestamp("2020-10-01 00:00")
+    set_now(monkeypatch, t0)
+    af.build_feat(SD, path=p)
+    world.omni_down = True
+    set_now(monkeypatch, t0 + 7 * H)
+    with pytest.warns(UserWarning, match="omni2.*simulated"):
+        af.update_feat(path=p)
+    assert read(p)[3]["omni2_ok"] is False
+    world.calls.clear()
+    set_now(monkeypatch, t0 + 7 * H + pd.Timedelta("30min"))        # within the 1 h retry interval
+    af.update_feat(path=p)
+    assert "omni2" not in srcs(world) and "rt" in srcs(world)
+    world.omni_down = False
+    world.calls.clear()
+    set_now(monkeypatch, t0 + 8 * H + pd.Timedelta("1min"))         # retry (< 6 h after success)
+    af.update_feat(path=p)
+    assert "omni2" in srcs(world) and read(p)[3]["omni2_ok"] is True
+    world.calls.clear()
+    set_now(monkeypatch, t0 + 9 * H + pd.Timedelta("2min"))         # ok again: 6 h throttle
+    af.update_feat(path=p)
+    assert "omni2" not in srcs(world)
+
+
+def test_omni2_throttle_without_prelim(world, tmp_path, monkeypatch, real_throttles):
+    world.omni_end_dst = pd.Timestamp("2021-03-31 23:00")
+    world.omni_end_f107 = pd.Timestamp("2021-03-31")
+    p = tmp_path / "s.hdf"
+    t0 = pd.Timestamp("2020-10-01 00:00")
+    set_now(monkeypatch, t0)
+    af.build_feat(SD, path=p)
+    assert read(p)[3]["n_prelim"] == 0
+    world.calls.clear()
+    set_now(monkeypatch, t0 + H)
+    af.update_feat(path=p)
+    assert "omni2" not in srcs(world) and "rt" in srcs(world)
+    world.calls.clear()
+    set_now(monkeypatch, t0 + 7 * H)
+    af.update_feat(path=p)
+    assert "omni2" in srcs(world)
+    world.calls.clear()
+    set_now(monkeypatch, t0 + 8 * H)
+    af.update_feat(path=p, force=True)
+    assert "omni2" in srcs(world)
+
+
+def test_tz_aware_and_now_edates(world, tmp_path, monkeypatch):
+    p, ref = tmp_path / "s.hdf", tmp_path / "ref.hdf"
+    af.build_feat(SD, pd.Timestamp("2020-10-31 23:00", tz="UTC"), path=p)
+    af.build_feat(SD, "2020-10-31 23:00", path=ref)
+    assert_stores_equal(p, ref)
+    set_now(monkeypatch, "2021-01-01 00:00")
+    af.update_feat(edate=pd.Timestamp("2020-12-31 19:00", tz="US/Eastern"), path=p)
+    af.update_feat(edate=pd.Timestamp("2021-01-01 00:00", tz="UTC"), path=ref)
+    assert_stores_equal(p, ref)
+    assert read(p)[3]["edate"] == "2021-01-01 00:00:00"
+    # "now" / "today" are UTC
+    assert af._naive_utc("now")[0] == pd.Timestamp("2021-01-01 00:00")
+    set_now(monkeypatch, "2021-01-01 05:30")
+    assert af._naive_utc(["Today", "NOW"]).tolist() == [pd.Timestamp("2021-01-01"),
+                                                         pd.Timestamp("2021-01-01 05:30")]

@@ -49,6 +49,7 @@ def no_network(*a, **k):
 @pytest.fixture(autouse=True)
 def _block_network(monkeypatch):
     monkeypatch.setattr(mio.requests, "get", no_network)
+    monkeypatch.setattr(mio._SESSION, "get", no_network)
 
 
 # --- OMNI2 ----------------------------------------------------------------
@@ -102,7 +103,7 @@ def test_omni2_hourly_streams(monkeypatch, tmp_path):
             return FakeResponse(OMNI2.read_bytes())
         return FakeResponse(b"not found", status=404)
 
-    monkeypatch.setattr(mio.requests, "get", fake_get)
+    monkeypatch.setattr(mio._SESSION, "get", fake_get)
     monkeypatch.chdir(tmp_path)
     df = mio.omni2_hourly("2015-01-12", "2016-01-01", http_path="http://x/omni")
     assert calls == ["http://x/omni/omni2_2015.dat", "http://x/omni/omni2_2016.dat"]
@@ -114,7 +115,7 @@ def test_omni2_hourly_timeout_message(monkeypatch):
     def fake_get(url, **k):
         raise requests.exceptions.ConnectTimeout("t")
 
-    monkeypatch.setattr(mio.requests, "get", fake_get)
+    monkeypatch.setattr(mio._SESSION, "get", fake_get)
     with pytest.raises(RuntimeError, match="local_dir"):
         mio.omni2_hourly("2015-01-01", "2015-01-02", http_path="http://x/")
 
@@ -130,7 +131,7 @@ def test_kyoto_dst_rt(monkeypatch):
             return FakeResponse(KYOTO.read_bytes())
         return FakeResponse(b"Forbidden", status=403)
 
-    monkeypatch.setattr(mio.requests, "get", fake_get)
+    monkeypatch.setattr(mio._SESSION, "get", fake_get)
     df = mio.kyoto_dst_rt("2026-11-30", "2026-12-31 23:00", base_url="http://k/rt")
     assert calls == ["http://k/rt/202611/dst2611.for.request",
                      "http://k/rt/202612/dst2612.for.request"]  # 2611 403 -> skipped
@@ -149,9 +150,103 @@ def test_kyoto_dst_rt(monkeypatch):
 
 
 def test_kyoto_dst_rt_range(monkeypatch):
-    monkeypatch.setattr(mio.requests, "get", lambda url, **k: FakeResponse(KYOTO.read_bytes()))
+    monkeypatch.setattr(mio._SESSION, "get", lambda url, **k: FakeResponse(KYOTO.read_bytes()))
     df = mio.kyoto_dst_rt("2026-12-02 03:00", "2026-12-02 06:00", base_url="http://k/rt/")
     assert df["Dst"].tolist() == [10, 23, 23, 16]
+
+
+def test_kyoto_bad_month_skipped(monkeypatch, capsys):
+    def fake_get(url, **k):
+        if url.endswith("202612/dst2612.for.request"):
+            return FakeResponse(KYOTO.read_bytes())
+        return FakeResponse(b"oops", status=503)        # after the session's retries
+
+    monkeypatch.setattr(mio._SESSION, "get", fake_get)
+    df = mio.kyoto_dst_rt("2026-11-30", "2026-12-31 23:00", base_url="http://k/rt")
+    assert len(df) == 31 * 24 and df["Dst"].notna().sum() == 2 * 24 + 18
+    assert "dst2611.for.request failed" in capsys.readouterr().out
+
+
+def test_kyoto_all_months_fail_raises(monkeypatch):
+    monkeypatch.setattr(mio._SESSION, "get", lambda url, **k: FakeResponse(b"x", status=500))
+    with pytest.raises(requests.exceptions.HTTPError):
+        mio.kyoto_dst_rt("2026-11-30", "2026-12-31", base_url="http://k/rt")
+
+    def down(url, **k):
+        raise requests.exceptions.ConnectTimeout("t")
+    monkeypatch.setattr(mio._SESSION, "get", down)
+    with pytest.raises(RuntimeError, match=r"Could not reach http://k/rt/202611"):
+        mio.kyoto_dst_rt("2026-11-30", "2026-12-31", base_url="http://k/rt")
+
+
+def test_kyoto_empty_file_is_no_data(monkeypatch, capsys):
+    monkeypatch.setattr(mio._SESSION, "get", lambda url, **k: FakeResponse(b"\n\n"))
+    df = mio.kyoto_dst_rt("2026-12-01", "2026-12-02", base_url="http://k/rt")
+    assert df.empty and list(df.columns) == ["DateTime", "Dst"]
+    assert "holds no data" in capsys.readouterr().out
+
+
+def test_stream_kyoto_dst_unchanged_for_den_fx(monkeypatch):
+    """den_fx calls stream_kyoto_dst(url): plain requests.get, same timeout, same errors."""
+    seen = {}
+
+    def fake_get(url, **k):
+        seen.update(k)
+        return FakeResponse(KYOTO.read_bytes())
+    monkeypatch.setattr(mio.requests, "get", fake_get)
+    df = mio.stream_kyoto_dst("http://k/x")
+    assert list(df.columns) == ["DateTime", "DST"] and len(df) == 31 * 24
+    assert seen["timeout"] == mio._TIMEOUT == 30 and seen["stream"] is True
+    monkeypatch.setattr(mio.requests, "get", lambda url, **k: FakeResponse(b""))
+    with pytest.raises(ValueError):                      # as before: nothing to concatenate
+        mio.stream_kyoto_dst("http://k/x")
+
+
+def test_session_retry_config():
+    a = mio._SESSION.get_adapter("https://x/")
+    r = a.max_retries
+    assert r.total == 3 and r.backoff_factor == 1
+    assert set(r.status_forcelist) == {500, 502, 503, 504}
+    assert set(r.allowed_methods) == {"GET", "HEAD"}
+    assert mio._SESSION.get_adapter("http://x/").max_retries.total == 3
+
+
+def test_5xx_is_retried(monkeypatch):
+    """A local server answers 503 twice, then the file: the reader gets the data."""
+    import http.server
+    import threading
+
+    hits = []
+    body = OMNI2.read_bytes()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            hits.append(self.path)
+            if len(hits) <= 2:
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        monkeypatch.delattr(mio._SESSION, "get")         # the real session (with retries)
+        monkeypatch.setattr(mio._SESSION.get_adapter("http://").max_retries, "backoff_factor", 0)
+        df = mio.omni2_hourly("2015-01-12", "2015-01-14 23:00",
+                              http_path=f"http://127.0.0.1:{srv.server_port}/omni/")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert len(hits) == 3 and len(df) == 72
 
 
 # --- F10.7 ----------------------------------------------------------------
@@ -170,7 +265,7 @@ def test_parse_celestrak_observed_only():
 
 
 def test_f107_recent(monkeypatch, tmp_path):
-    monkeypatch.setattr(mio.requests, "get", lambda url, **k: FakeResponse(F107.read_bytes()))
+    monkeypatch.setattr(mio._SESSION, "get", lambda url, **k: FakeResponse(F107.read_bytes()))
     monkeypatch.chdir(tmp_path)
     df = mio.f107_recent("2026-11-28", "2026-12-31", url="http://c/SW-All.csv")
     assert df["Date"].tolist() == list(pd.date_range("2026-11-28", "2026-12-02"))

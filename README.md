@@ -47,7 +47,7 @@ den_apx.setup(archive='path/to/apx_model.tar.gz')   # install from a local copy 
 den_apx.setup(force=True)             # re-install
 ```
 
-`setup()` does nothing if the model and the store are already installed. The archive (about 880 MB, all horizons) is unpacked into `data_dir` (see Local Installation). These `mltdm.yaml` keys apply:
+`setup()` does nothing if the model and the store are already installed. If the archive is not in the Zenodo record (or Zenodo cannot be reached), `setup()` raises an error telling you to install from a local copy with `setup(archive=...)`. The archive (about 880 MB, all horizons) is unpacked into `data_dir` (see Local Installation). These `mltdm.yaml` keys apply:
 
 * `apx_model`: the archive name on Zenodo.
 * `apx_model_dir`: the model folder (default `apx_model`).
@@ -72,7 +72,7 @@ m.plot_dorbit(orb)
 fc = m.pred_den(targets, lat=45., lon=-60., alt=400., issue_time=I, prelim=True)
 ```
 
-Every output is a long DataFrame with these columns: `DateTime`, `lat`, `lon`, `alt`, `den`, `ln_den`, `horizon_h` and `prelim`. Local time in den_apx is the **solar** local time UT + lon/15, not MLT.
+Every output is a long DataFrame with these columns: `DateTime`, `lat`, `lon`, `alt`, `den`, `ln_den`, `horizon_h` and `prelim`. Local time in den_apx is the **solar** local time UT + lon/15, not MLT. Times are UTC: naive times are taken as UTC, tz-aware times are converted, and `"now"`/`"today"` mean UTC now/today.
 
 `pred_den_lt` and `plot_dpolar` give polar maps. `pred_den_altlat` and `plot_altlat` give altitude–latitude slices. `pred_den_profile(..., parts=True)` also returns the model terms.
 
@@ -84,9 +84,9 @@ The drivers are hourly Dst and daily F10.7, adjusted to 1 AU. Their features are
 * **Kyoto provisional Dst**, after the last OMNI2 value. It counts as archive data.
 * **Kyoto real-time Dst** and **CelesTrak observed F10.7_ADJ** (equal to the OMNI2 F10.7, see `docs/den_apx_f107_check.md`), after the archive data. These are **near-real-time (prelim)** rows.
 
-The store updates itself when a prediction needs newer drivers (`apx_den(update=False)` turns this off). `den_apx.update_feat()` updates it explicitly, replacing prelim values with OMNI2/provisional values once those are available. `den_apx.load_feat(sdate, edate)` returns the driver rows and a coverage report. `den_apx.build_feat()` rebuilds the store from scratch. A rebuild uses the current OMNI2 files, which may differ slightly from the files used in training.
+The store updates itself when a prediction needs newer drivers (`apx_den(update=False)` turns this off; a missing store is still built). If an update fails (offline, file in use), a warning is issued and the existing store is used. Updates are throttled per source (OMNI2 and Kyoto provisional every 6 h, CelesTrak every 3 h, Kyoto real-time every update); `den_apx.update_feat(force=True)` fetches everything now. An `apx_den` object caches the driver rows it read: set `m.feat = None` (or make a new object) to reload them after a manual update. `den_apx.update_feat()` updates it explicitly, replacing prelim values with OMNI2/provisional values once those are available. `den_apx.load_feat(sdate, edate)` returns the driver rows and a coverage report. `den_apx.build_feat()` rebuilds the store from scratch. A rebuild uses the current OMNI2 files, which may differ slightly from the files used in training.
 
-Predictions that need prelim drivers raise a `ValueError` unless you pass `prelim=True`. The `prelim` column then flags those rows. Gaps of more than 2 h in the drivers raise an error, or give NaN with `strict=False`. They are never silently filled.
+Predictions that need prelim drivers raise a `ValueError` unless you pass `prelim=True`. The `prelim` column then flags those rows. `prelim=False` does not mean final: the most recent OMNI2 Dst is quick-look data and can still be revised. Gaps of more than 2 h in the drivers raise an error, or give NaN with `strict=False`. They are never silently filled.
 
 **F10.7 age check:** if the F10.7 value used is more than 72 h old at the issue time:
 

@@ -428,3 +428,230 @@ def test_device_default_from_config(monkeypatch):
     assert ad.apx_den(n_lat=3, n_lon=4, n_lt=4, update=False, device="cuda").device == "cuda"
     monkeypatch.delitem(mltdm.c_dat, "apx_device")
     assert ad.apx_den(n_lat=3, n_lon=4, n_lt=4, update=False).device == "auto"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# times: "now"/"today", mixed formats, NaT (no model needed)
+# ─────────────────────────────────────────────────────────────────────────────
+def test_now_today_are_utc(monkeypatch):
+    monkeypatch.setattr(af, "_utcnow", lambda: pd.Timestamp("2021-03-04 05:06:07"))
+    assert ad._to_naive_utc("now")[0] == pd.Timestamp("2021-03-04 05:06:07")
+    assert ad._to_naive_utc(" Today ")[0] == pd.Timestamp("2021-03-04")
+    t = ad._to_naive_utc(["NOW", "2020-01-01 12:00"])
+    assert t.tolist() == [pd.Timestamp("2021-03-04 05:06:07"), pd.Timestamp("2020-01-01 12:00")]
+    t = ad._to_naive_utc(pd.Series(["today", "2020-01-01"]))
+    assert t[0] == pd.Timestamp("2021-03-04")
+    assert ad.apx_den._times("today", "now", "1h")[-1] == pd.Timestamp("2021-03-04 05:00")
+
+
+def test_mixed_format_strings():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        t = ad._to_naive_utc(["2020-01-01 12:00", "2020-01-02T06:30:00"])
+        assert t.tolist() == [pd.Timestamp("2020-01-01 12:00"), pd.Timestamp("2020-01-02 06:30")]
+        t = ad._to_naive_utc(["2020-01-01 12:00", "2020/01/02 06:30"])
+        assert t[1] == pd.Timestamp("2020-01-02 06:30")
+    with pytest.raises(ValueError, match="could not convert"):
+        ad._to_naive_utc(["2020-01-01", "not a time"])
+
+
+def test_nat_with_mixed_tz_raises():
+    vals = [pd.Timestamp("2020-01-01 14:00", tz="Europe/Berlin"),
+            pd.Timestamp("2020-01-01 08:00", tz="America/New_York"), pd.NaT]
+    with pytest.warns(UserWarning, match="mixed"):
+        with pytest.raises(ValueError, match="NaT"):
+            ad._to_naive_utc(vals)
+    with pytest.raises(ValueError, match="NaT"):
+        ad._to_naive_utc(["2020-01-01", None])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# driver cache and failing updates (synthetic store, no model needed)
+# ─────────────────────────────────────────────────────────────────────────────
+def _synthetic_store(p, end="2020-03-31 23:00", nrt_from=None, edate="2020-04-01"):
+    hours = pd.date_range("2020-01-01", end, freq="h")
+    days = pd.date_range("2020-01-01", pd.Timestamp(end).normalize(), freq="D")
+    rd = af._clean_raw(pd.DataFrame({"DateTime": hours, "Dst": -10.0 - np.arange(len(hours)) % 7,
+                                     "src": "omni2"}), "DateTime", "Dst")
+    rf = af._clean_raw(pd.DataFrame({"Date": days, "F107": 100.0 + np.arange(len(days)) % 5,
+                                     "src": "omni2"}), "Date", "F107")
+    if nrt_from is not None:
+        rd.loc[rd["DateTime"] >= nrt_from, "src"] = "kyoto_rt"
+        rf.loc[rf["Date"] >= nrt_from, "src"] = "celestrak"
+    drv = af.drivers_from_raw(rd, rf)
+    af._write_store(p, rd, rf, drv, af._meta(rd, rf, drv, "2020-01-01", edate))
+    return drv
+
+
+def _spy_load(monkeypatch):
+    calls = []
+    orig = af.load_feat
+
+    def spy(*a, **k):
+        calls.append(a)
+        return orig(*a, **k)
+
+    monkeypatch.setattr(af, "load_feat", spy)
+    return calls
+
+
+def test_driver_cache_bounded(tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    _synthetic_store(p)
+    calls = _spy_load(monkeypatch)
+    m = ad.apx_den(n_lat=3, n_lon=4, n_lt=4, update=False, feat_path=p)
+    t0 = pd.Timestamp("2020-01-05")
+    for k in range(200):                          # 50 days of 6-hourly calls
+        t = t0 + k * 6 * H
+        m._drivers(t - 2 * H, t)
+        assert m.feat.index.max() == t
+        assert len(m.feat) <= (ad.CACHE_JOIN / H) + 53
+    assert m.feat.index.min() >= t0 + 199 * 6 * H - ad.CACHE_JOIN - 53 * H
+    n = len(calls)
+    m._drivers(t - 30 * H, t - 3 * H)            # inside the cached span: no reload
+    assert len(calls) == n
+
+
+def test_driver_cache_span_clamped_then_store_extended(tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    _synthetic_store(p, end="2020-03-15 23:00")
+    calls = _spy_load(monkeypatch)
+    m = ad.apx_den(n_lat=3, n_lon=4, n_lt=4, update=False, feat_path=p)
+    lo, hi = pd.Timestamp("2020-03-14"), pd.Timestamp("2020-03-20")
+    m._drivers(lo, hi)
+    assert m._feat_span[1] == pd.Timestamp("2020-03-16 00:00")      # store coverage, not hi
+    assert m.feat.index.max() == pd.Timestamp("2020-03-16 00:00")
+    m._drivers(lo, pd.Timestamp("2020-03-15 12:00"))                 # covered: cached
+    assert len(calls) == 1
+    _synthetic_store(p, end="2020-03-31 23:00")                     # another process extends it
+    tab = m._drivers(lo, hi)
+    assert len(calls) == 2 and tab.index.max() == hi
+    assert m._feat_span == (lo - 50 * H, hi)
+    m._drivers(lo, hi)
+    assert len(calls) == 2
+
+
+def test_driver_cache_prelim_reloaded_after_interval(tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    _synthetic_store(p, nrt_from="2020-03-15")
+    now = {"t": pd.Timestamp("2020-04-01 00:00")}
+    monkeypatch.setattr(af, "_utcnow", lambda: now["t"])
+    calls = _spy_load(monkeypatch)
+    m = ad.apx_den(n_lat=3, n_lon=4, n_lt=4, update=False, feat_path=p)
+    lo, hi = pd.Timestamp("2020-03-20"), pd.Timestamp("2020-03-21")
+    m._drivers(lo, hi)
+    now["t"] += pd.Timedelta("5min")
+    m._drivers(lo, hi)
+    assert len(calls) == 1
+    now["t"] += af.UPDATE_MIN_INTERVAL
+    m._drivers(lo, hi)
+    assert len(calls) == 2
+    # archive-only cache: never reloaded for age
+    m._drivers(pd.Timestamp("2020-02-01"), pd.Timestamp("2020-02-02"))
+    now["t"] += pd.Timedelta("1D")
+    m._drivers(pd.Timestamp("2020-02-01"), pd.Timestamp("2020-02-02"))
+    assert len(calls) == 3
+
+
+def test_drivers_update_failure_uses_store(tmp_path, monkeypatch):
+    p = tmp_path / "s.hdf"
+    _synthetic_store(p)
+    monkeypatch.setattr(af, "_last_failed_update", {})
+
+    def boom(*a, **k):
+        raise OSError("SPDF down (simulated)")
+
+    monkeypatch.setattr(af, "update_feat", boom)
+    m = ad.apx_den(n_lat=3, n_lon=4, n_lt=4, update=True, feat_path=p)
+    with pytest.warns(UserWarning, match="simulated"):
+        tab = m._drivers(pd.Timestamp("2020-03-30"), pd.Timestamp("2020-04-05"))
+    assert tab.index.max() == pd.Timestamp("2020-04-01 00:00")
+    assert "simulated" in m.feat_report["update_error"]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# review batch C: validation, parts, plot helpers
+# ─────────────────────────────────────────────────────────────────────────────
+def test_norm_freq():
+    assert ad._norm_freq("1H") == "1h" and ad._norm_freq("H") == "h"
+    assert ad._norm_freq("15T") == "15min" and ad._norm_freq("30S") == "30s"
+    for f in ("1h", "10min", "1D", "1MS", "2BH", pd.Timedelta("1h")):
+        assert ad._norm_freq(f) == f
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        a = ad.apx_den._times("2020-01-01", "2020-01-01 03:00", "1H")
+    assert a.equals(ad.apx_den._times("2020-01-01", "2020-01-01 03:00", "1h"))
+
+
+def test_times_validation():
+    with pytest.raises(ValueError, match="before sdate"):
+        ad.apx_den._times("2020-01-02", "2020-01-01", "1h")
+    with pytest.raises(ValueError, match="single times"):
+        ad.apx_den._times(["2020-01-01", "2020-01-01 05:00"], "2020-01-02", "1h")
+    with pytest.raises(ValueError, match="single times"):
+        ad.apx_den._times("2020-01-01", ["2020-01-02", "2020-01-03"], "1h")
+    t = ad.apx_den._times(["2020-01-01", "2020-01-01 05:00"], None, "1h")   # list of times
+    assert len(t) == 2
+    assert len(ad.apx_den._times(["2020-01-01"], "2020-01-01 02:00", "1h")) == 3
+
+
+def test_scalar_alt():
+    assert ad._scalar_alt(400) == 400.0 and ad._scalar_alt(np.float32(300)) == 300.0
+    # one-element list/array accepted (worked on older numpy; keep it working)
+    assert ad._scalar_alt([400]) == 400.0 and ad._scalar_alt(np.array([400.0])) == 400.0
+    for a in ([300, 400], np.array([300.0, 400.0])):
+        with pytest.raises(ValueError, match="single altitude"):
+            ad._scalar_alt(a)
+
+
+def test_plot_helpers_no_model():
+    from mltdm.den_apx import _plot
+    t = pd.DatetimeIndex(pd.date_range("2020-01-01", periods=5, freq="10min"))
+    lo, hi = _plot.span_edges(t, 2, 2)
+    assert lo == t[2] - pd.Timedelta("5min") and hi == t[2] + pd.Timedelta("5min")
+    lo, hi = _plot.span_edges(t, 0, 4)
+    assert lo == t[0] - pd.Timedelta("5min") and hi == t[4] + pd.Timedelta("5min")
+    lo, hi = _plot.span_edges(t[:1], 0, 0)
+    assert hi > lo
+    rows = pd.DataFrame({"lat": np.repeat([0.0, 0.0, 10.0], 2), "alt": np.tile([100.0, 200.0], 3)})
+    lats, alts = _plot.slice_shape(rows)
+    assert lats.tolist() == [0.0, 0.0, 10.0] and alts.tolist() == [100.0, 200.0]
+    with pytest.raises(ValueError):
+        _plot.slice_shape(rows.sort_values("alt", kind="stable"))
+    with pytest.raises(ValueError):
+        _plot.slice_shape(rows.iloc[:5])
+
+
+@pytest.mark.needs_model
+def test_validation_batch_c(m):
+    for lt in (np.nan, np.inf, -np.inf):
+        with pytest.raises(ValueError, match="lt must be finite"):
+            m.pred_den_altlat(T0, lt=lt)
+    for lon in (np.nan, np.inf):
+        with pytest.raises(ValueError, match="longitude"):
+            m.pred_den_altlat(T0, lon=lon)
+    with pytest.raises(ValueError, match="lats must be one-dimensional"):
+        m.pred_den_altlat(T0, lt=12.0, lats=[[0.0, 10.0], [20.0, 30.0]])
+    for f in (m.pred_den_geo, m.pred_den_lt):
+        with pytest.raises(ValueError, match="single altitude"):
+            f(T0, alt=[300, 400])
+        with pytest.raises(ValueError, match="before sdate"):
+            f(T0, T0 - H)
+        with pytest.raises(ValueError, match="single times"):
+            f([T0, T0 + H], T0 + 2 * H)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", FutureWarning)
+        a = m.pred_den_geo(T0, T0 + 2 * H, freq="1H")
+    pd.testing.assert_frame_equal(a, m.pred_den_geo(T0, T0 + 2 * H, freq="1h"))
+
+
+@pytest.mark.needs_model
+def test_profile_parts_ln_equals_plain(m):
+    lat, lon = [-60.0, 0.0, 45.0], [10.0, 100.0, -120.0]
+    a = m.pred_den_profile(T0, lat, lon)
+    b = m.pred_den_profile(T0, lat, lon, parts=True)
+    np.testing.assert_allclose(b["ln_den"].to_numpy(), a["ln_den"].to_numpy(), rtol=0, atol=1e-10)
+    np.testing.assert_allclose(b["den"].to_numpy(), a["den"].to_numpy(), rtol=1e-10)
+    np.testing.assert_allclose(b["H_eff"].to_numpy(), a["H_eff"].to_numpy(), rtol=1e-8)
+    pd.testing.assert_frame_equal(b[a.columns.drop(["den", "ln_den", "H_eff"])],
+                                  a[a.columns.drop(["den", "ln_den", "H_eff"])])

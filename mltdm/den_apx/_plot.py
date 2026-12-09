@@ -65,6 +65,56 @@ def grid_values(rows: pd.DataFrame, shape, log=True, what="map"):
     return v
 
 
+def check_grid(rows: pd.DataFrame, checks, what="map"):
+    """After the row-count check: the coordinates of ``rows`` must be the grid's.
+
+    ``checks``: (column, expected array of the grid shape, label) triples;
+    columns missing from ``rows`` are skipped. Catches frames from another
+    grid with the same number of points, and sorted or filtered frames.
+    """
+    for col, exp, lab in checks:
+        if col not in rows:
+            continue
+        v = rows[col].to_numpy(float).reshape(np.shape(exp))
+        if not np.allclose(v, exp, rtol=0, atol=1e-6, equal_nan=False):
+            raise ValueError(f"{what}: the {lab} of the rows do not match this apx_den grid "
+                             f"(shape {np.shape(exp)}); pass the unsorted output of the matching "
+                             f"pred_* method of an apx_den object with the same grid")
+
+
+def slice_shape(rows: pd.DataFrame, what="plot_altlat"):
+    """(lats, alts) of one time of pred_den_altlat output (latitude-major, then altitude).
+
+    The altitude period is where the first altitude recurs (robust to repeated
+    latitudes); the layout is then checked.
+    """
+    lat = rows["lat"].to_numpy(float)
+    alt = rows["alt"].to_numpy(float)
+    rec = np.flatnonzero(alt[1:] == alt[0])
+    m = int(rec[0]) + 1 if len(rec) else len(alt)
+    if len(alt) % m:
+        raise ValueError(f"{what}: {len(alt)} rows are not a latitude x altitude slice "
+                         f"(altitude period {m}); pass the unsorted output of pred_den_altlat")
+    A = alt.reshape(-1, m)
+    L = lat.reshape(-1, m)
+    if not (np.all(A == A[0]) and np.all(L == L[:, :1])):
+        raise ValueError(f"{what}: rows are not ordered latitude-major then altitude; pass the "
+                         f"unsorted output of pred_den_altlat")
+    return L[:, 0], A[0]
+
+
+def span_edges(t: pd.DatetimeIndex, a: int, b: int):
+    """Time span covering samples a..b (inclusive): from the midpoint with the previous
+    sample to the midpoint with the next; at the ends +- half the median spacing."""
+    n = len(t)
+    half = (pd.Series(t).diff().dropna().median() / 2) if n > 1 else pd.Timedelta(seconds=30)
+    if pd.isna(half):
+        half = pd.Timedelta(seconds=30)
+    lo = t[a] - ((t[a] - t[a - 1]) / 2 if a > 0 else half)
+    hi = t[b] + ((t[b + 1] - t[b]) / 2 if b < n - 1 else half)
+    return lo, hi
+
+
 def cbar_label(log):
     return LOG_LABEL if log else LIN_LABEL
 

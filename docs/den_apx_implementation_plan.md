@@ -343,3 +343,17 @@ Kyoto real-time Dst vs OMNI2 Dst: OMNI2's recent Dst comes from Kyoto. Still, co
 - **About 8 % of profiles** show small (≤ 3 %) dips in effective scale height near the O/He transition.
 - **No uncertainty estimate.** Skill degrades with horizon (CHAMP ≈ 9 % at 0 h → 13 % at 48 h).
 - **Near-real-time drivers** (Kyoto real-time Dst, recent F10.7) differ from final values. The skill penalty is not yet quantified; prelim output is flagged.
+
+## 12. Implementation notes (as built)
+
+Deviations from, and additions to, the plan above:
+
+- **Full driver recompute.** `update_feat` recomputes the whole `drivers` table from the raw series on every update (seconds; exact) instead of recomputing from 120 days before the first changed value (section 5.3 step 4); the 13-day F10.7 EWMA would need ~220 days of warm-up to agree to 1e-5.
+- **Source chain and `src` values.** Dst: `omni2` → `kyoto_prov` (Kyoto provisional, archive quality) → `kyoto_rt` (Kyoto real-time); F10.7: `omni2` → `celestrak`. Each source fills only the times after the last valid value of the sources above it.
+- **`prelim` definition.** A driver row is prelim if T ≥ the availability time of the earliest near-real-time (`kyoto_rt`, `celestrak`) raw value; EWMAs carry information forward, so every later row is flagged. `prelim=False` is not "final": recent OMNI2 Dst is quick-look and can be revised (updates pick revisions up).
+- **F10.7 source.** CelesTrak `F10.7_ADJ` (observed rows); OMNI2's F10.7 is the flux adjusted to 1 AU and equals it (`docs/den_apx_f107_check.md`).
+- **F10.7 age check.** Rows carry `f107_T`; if the F10.7 used is more than 72 h old at the issue time, prelim rows raise (stalled source) and archive rows warn (OMNI2 has its own gaps).
+- **Store shipped in the archive.** `apx_model.tar.gz` contains a driver store built from the training-era OMNI2 files (1995–2025); `setup()` installs it (keeping a `.bak` of an existing store with `force=True`), later updates extend it.
+- **Model format.** XGBoost models are stored as `.ubj` (UBJSON); requires xgboost ≥ 3.4 (saved with 3.4.2).
+- **Store robustness.** Lock file `<store>.lock` (stale after 30 min), atomic replace with retries (Windows), cleanup of stale temp files, a clear error for an unreadable store; a failed update warns and the existing store is used. Per-source throttles in `update_feat` (OMNI2 6 h, retried 1 h after a failure; Kyoto provisional 6 h; CelesTrak 3 h; Kyoto real-time every update; `force=True` bypasses), `load_feat` updates at most every 10 min. An OMNI2 failure during an update is tolerated (meta `omni2_ok` False; near-real-time sources fill in).
+- **`tools/` is local-only** (packaging, golden-value and check scripts; git-ignored, not part of the package).

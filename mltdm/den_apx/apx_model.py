@@ -20,10 +20,18 @@ and::
 The operation order follows REF (den_pcaxg.models) so results agree to float
 round-off. Altitudes are not range-checked here (the spline extrapolates);
 the user API validates them.
+
+NaN features are **not** refused here: XGBoost treats them as missing values
+and predicts silently. :class:`mltdm.den_apx.apx_den.apx_den` guards against
+this with :func:`mltdm.den_apx.apx_feat.check_coverage` (error, or NaN rows
+with ``strict=False``); callers of this engine must check their features.
 """
 from __future__ import annotations
 
 import json
+import re
+import sys
+import threading
 import time
 import warnings
 from pathlib import Path
@@ -35,8 +43,14 @@ from scipy.interpolate import CubicSpline
 HORIZONS = (0, 1, 2, 3, 6, 9, 12, 18, 24, 36, 48)
 DEFAULT_CHUNK = 200_000
 
-_CACHE: dict = {}            # (h, device, model dir) -> ApxHorizon
+# Caches, keyed on the resolved model folder. All access holds _LOCK.
+_CACHE: dict = {}            # (h, device, model dir[, 'auto']) -> ApxHorizon
 _AUTO_DEVICE: dict = {}      # model dir -> device chosen by device="auto"
+_LOCK = threading.RLock()
+_this = sys.modules[__name__]   # module alias: model_dir() is shadowed by load_horizon's argument
+
+# xgboost's warning when predicting from host (numpy/pandas) data on the GPU
+_MISMATCH_MSG = r'.*mismatched devices.*'
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -184,6 +198,10 @@ class ApxHorizon:
     and selected by name, in each model's stored order.
     """
 
+    #: True if created by ``load_horizon(..., device='auto')``: a failing GPU
+    #: prediction then falls back to the CPU instead of raising.
+    auto_device = False
+
     def __init__(self, horizon_h, coef: _Coef, corrections: list, shapes: list,
                  device='cpu', path=None, manifest=None):
         if len(corrections) != len(shapes):
@@ -220,16 +238,41 @@ class ApxHorizon:
         return X[self.columns].astype(np.float32)
 
     def _xgb_ctx(self):
-        """Silence xgboost's 'mismatched devices' warning when predicting from host data on GPU."""
+        """Silence xgboost's 'mismatched devices' warning when predicting from host data on GPU.
+
+        Only that warning is filtered; other warnings still surface.
+        """
         import contextlib
-        import xgboost
         if self.device == 'cpu':
             return contextlib.nullcontext()
         stack = contextlib.ExitStack()
-        stack.enter_context(xgboost.config_context(verbosity=0))
         stack.enter_context(warnings.catch_warnings())
-        warnings.simplefilter('ignore')
+        warnings.filterwarnings('ignore', message=_MISMATCH_MSG)
         return stack
+
+    def _run(self, fn):
+        """Run ``fn()`` (a prediction) on this model's device.
+
+        A model created by ``load_horizon(..., device='auto')`` on CUDA falls
+        back to the CPU (once, with a message) if the GPU prediction fails,
+        e.g. out of GPU memory; a forced device raises.
+        """
+        try:
+            with self._xgb_ctx():
+                return fn()
+        except Exception as e:  # noqa: BLE001
+            if not (self.auto_device and self.device != 'cpu' and _is_cuda_error(e)):
+                raise
+            print(f'den_apx: CUDA prediction failed for horizon {self.horizon_h} '
+                  f'({_err_line(e)}); using the CPU for this model.')
+            self.to_cpu()
+        return fn()
+
+    def to_cpu(self) -> None:
+        """Move every regressor of this model to the CPU."""
+        for r in self.regressors():
+            r.set_device('cpu')
+        self.device = 'cpu'
 
     @staticmethod
     def _chunks(n, chunk):
@@ -259,9 +302,11 @@ class ApxHorizon:
         n = len(Xf)
         alt = np.broadcast_to(np.asarray(alt, float), (n,))
         out = np.empty(n, dtype=float)
-        with self._xgb_ctx():
+
+        def run():
             for s in self._chunks(n, chunk):
                 out[s] = self._points(Xf.iloc[s], alt[s])
+        self._run(run)
         return out
 
     def predict_profile(self, X, alts, chunk=DEFAULT_CHUNK) -> np.ndarray:
@@ -270,9 +315,11 @@ class ApxHorizon:
         alts = np.atleast_1d(np.asarray(alts, float))
         n = len(Xf)
         out = np.empty((n, len(alts)), dtype=float)
-        with self._xgb_ctx():
+
+        def run():
             for s in self._chunks(n, chunk):
                 out[s] = self._profile(Xf.iloc[s], alts)
+        self._run(run)
         return out
 
     def parts(self, X, alt, grid=False, chunk=DEFAULT_CHUNK) -> dict:
@@ -296,7 +343,8 @@ class ApxHorizon:
             shp = (n,)
         sur, fo, g = (np.empty(shp) for _ in range(3))
         D = np.empty((n, len(self.corrections)))
-        with self._xgb_ctx():
+
+        def run():
             for s in self._chunks(n, chunk):
                 Xc = Xf.iloc[s]
                 sc = self.coef.scores(Xc)
@@ -309,6 +357,7 @@ class ApxHorizon:
                     fo[s] = self.shapes[0].at(Xc, a[s])
                     g[s] = self.shapes[1].at(Xc, a[s])
                 D[s] = self._deltas(Xc)
+        self._run(run)
         return {'surrogate': sur, 'f_O': fo, 'delta_O': D[:, 0], 'delta_H': D[:, 1], 'g': g}
 
 
@@ -316,13 +365,54 @@ class ApxHorizon:
 # Loading and device selection
 # ─────────────────────────────────────────────────────────────────────────────
 def _check_horizon(h) -> int:
+    """Validate one horizon (hours); return it as int.
+
+    Accepts ints, integral floats, numpy integer/float scalars and 0-d arrays,
+    and decimal strings such as ``'6'`` (shared with ``den_apx.setup``).
+    """
     try:
+        if np.ndim(h) != 0:
+            raise TypeError
         hi = int(h)
-    except (TypeError, ValueError):
-        raise ValueError(f'horizon must be one of {HORIZONS} (hours), got {h!r}') from None
-    if hi != h or hi not in HORIZONS:
-        raise ValueError(f'no trained model for horizon {h!r} h; trained horizons: {HORIZONS}')
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f'horizon {h!r} is not an integer; horizon must be one of '
+                         f'{HORIZONS} (hours)') from None
+    if not (bool(hi == h) or (isinstance(h, str) and str(hi) == h)):
+        raise ValueError(f'horizon {h!r} is not an integer; horizon must be one of '
+                         f'{HORIZONS} (hours)')
+    if hi not in HORIZONS:
+        raise ValueError(f'no trained model for horizon {h!r} h (horizon is not trained); '
+                         f'trained horizons: {HORIZONS}')
     return hi
+
+
+def _norm_device(device) -> str:
+    """'auto', 'cpu', or a CUDA device ('gpu', 'CUDA', 'cuda:0' -> 'cuda'; 'cuda:1' kept)."""
+    d = str(device).strip().lower()
+    if d in ('auto', 'cpu'):
+        return d
+    m = re.fullmatch(r'(?:cuda|gpu)(?::(\d+))?', d)
+    if m:
+        return 'cuda' if m.group(1) in (None, '0') else f'cuda:{int(m.group(1))}'
+    if d.startswith('cuda'):
+        return d                # passed through; xgboost decides (and raises)
+    raise ValueError(f"device must be 'auto', 'cpu' or 'cuda', got {device!r}")
+
+
+def _err_line(e) -> str:
+    msg = str(e).splitlines()[0][:200] if str(e) else ''
+    return f'{type(e).__name__}: {msg}' if msg else type(e).__name__
+
+
+def _is_cuda_error(e) -> bool:
+    """An error that a CPU retry may fix: any XGBoostError, or a RuntimeError mentioning CUDA."""
+    try:
+        from xgboost.core import XGBoostError
+    except ImportError:  # pragma: no cover
+        XGBoostError = ()
+    if XGBoostError and isinstance(e, XGBoostError):
+        return True
+    return isinstance(e, RuntimeError) and 'cuda' in str(e).lower()
 
 
 def _try_device(reg: _Regressor, device: str) -> None:
@@ -331,31 +421,35 @@ def _try_device(reg: _Regressor, device: str) -> None:
     reg.set_device(device)
     X1 = pd.DataFrame(np.zeros((1, len(reg.columns)), np.float32), columns=reg.columns)
     with xgboost.config_context(verbosity=0), warnings.catch_warnings():
-        warnings.simplefilter('ignore')
+        warnings.filterwarnings('ignore', message=_MISMATCH_MSG)
         p = reg.predict(X1)
     if np.shape(p) != (1,):
         raise RuntimeError(f'unexpected test prediction shape {np.shape(p)} on {device}')
 
 
-def _resolve_device(device: str, hdir: Path, fmt: str) -> str:
-    device = str(device).lower()
-    if device == 'cpu':
-        return 'cpu'
-    if device.startswith('cuda') or device == 'gpu':
-        return 'cuda' if device == 'gpu' else device
-    if device != 'auto':
-        raise ValueError(f"device must be 'auto', 'cpu' or 'cuda', got {device!r}")
-    key = str(hdir.parent)
+def _probe_cuda(hdir: Path, fmt: str) -> None:
+    """1-row CUDA test prediction with one regressor of ``hdir`` (raises on failure)."""
+    _try_device(_Regressor.load(hdir / 'full_coef00', fmt), 'cuda')
+
+
+def _auto_device(hdir: Path, fmt: str, key: str) -> str:
+    """Device for device='auto' in model folder ``key`` (probed once, then remembered)."""
     if key not in _AUTO_DEVICE:
-        reg = _Regressor.load(hdir / 'full_coef00', fmt)
         try:
-            _try_device(reg, 'cuda')
+            _probe_cuda(hdir, fmt)
             _AUTO_DEVICE[key] = 'cuda'
         except Exception as e:  # noqa: BLE001  any failure -> CPU
-            print(f'den_apx: CUDA not usable ({type(e).__name__}: {str(e).splitlines()[0][:200] if str(e) else ""}); '
-                  'using the CPU.')
+            print(f'den_apx: CUDA not usable ({_err_line(e)}); using the CPU.')
             _AUTO_DEVICE[key] = 'cpu'
     return _AUTO_DEVICE[key]
+
+
+def _resolve_device(device: str, hdir: Path, fmt: str) -> str:
+    """Normalised device; 'auto' is resolved by a (once per model folder) CUDA probe."""
+    dev = _norm_device(device)
+    if dev != 'auto':
+        return dev
+    return _auto_device(hdir, fmt, str(Path(hdir).parent.resolve()))
 
 
 def _load(hdir: Path, h: int, fmt: str, device: str) -> ApxHorizon:
@@ -363,6 +457,9 @@ def _load(hdir: Path, h: int, fmt: str, device: str) -> ApxHorizon:
     man = json.loads((hdir / 'manifest.json').read_text())
     if man.get('kind') != 'multimode_surrogate':
         raise ValueError(f"{hdir}: unsupported model kind {man.get('kind')!r}")
+    if 'horizon_h' in man and man['horizon_h'] != h:
+        raise ValueError(f"{hdir}: manifest is for horizon {man['horizon_h']!r} h, not {h} h "
+                         '(mis-copied model folder?); re-run den_apx.setup(force=True)')
     shapes = []
     for info in man['shapes']:
         if info.get('type') == 'predicted':
@@ -389,6 +486,12 @@ def _load(hdir: Path, h: int, fmt: str, device: str) -> ApxHorizon:
     return mod
 
 
+def _cache_key(h: int, dev: str, kdir: str, auto: bool) -> tuple:
+    # CUDA models created by 'auto' (which may fall back to the CPU at predict
+    # time) are kept apart from forced-'cuda' ones, which must keep raising.
+    return (h, dev, kdir, 'auto') if auto and dev != 'cpu' else (h, dev, kdir)
+
+
 def load_horizon(h, device='auto', model_dir=None) -> ApxHorizon:
     """Load (and cache) the model for horizon ``h`` (hours).
 
@@ -398,26 +501,72 @@ def load_horizon(h, device='auto', model_dir=None) -> ApxHorizon:
         Trained horizon, one of :data:`HORIZONS`.
     device : {'auto', 'cpu', 'cuda'}
         ``'auto'`` uses CUDA if a 1-row test prediction works, else the CPU
-        (with a one-time message). ``'cpu'`` / ``'cuda'`` force the device;
-        a failing ``'cuda'`` raises.
+        (with a one-time message); if loading the horizon on CUDA, or a later
+        GPU prediction, fails (e.g. out of GPU memory) that model falls back to
+        the CPU. ``'cpu'`` / ``'cuda'`` force the device; a failing ``'cuda'``
+        raises. ``'gpu'``, ``'CUDA'`` and ``'cuda:0'`` mean ``'cuda'``.
     model_dir : path, optional
         Folder with the unpacked archive (default :func:`model_dir`).
+
+    Thread-safe: concurrent calls for the same model return one object.
     """
     h = _check_horizon(h)
-    mdir = Path(model_dir) if model_dir is not None else globals()['model_dir']()
-    hdir = mdir / f'h{h:02d}'
-    if not (hdir / 'manifest.json').is_file():
-        raise FileNotFoundError(f'den_apx model files not found in {hdir}. Run den_apx.setup() '
-                                'to download them:\n\timport mltdm.den_apx as den_apx\n\tden_apx.setup()')
-    fmt = _model_format(mdir)
-    dev = _resolve_device(device, hdir, fmt)
-    key = (h, dev, str(mdir.resolve()))
-    if key not in _CACHE:
-        _CACHE[key] = _load(hdir, h, fmt, dev)
-    return _CACHE[key]
+    dev_req = _norm_device(device)
+    mdir = Path(model_dir) if model_dir is not None else _this.model_dir()
+    kdir = str(mdir.resolve())
+    auto = dev_req == 'auto'
+    with _LOCK:
+        dev = _AUTO_DEVICE.get(kdir) if auto else dev_req
+        if dev is not None:                      # fast path: no file access
+            for key in ((_cache_key(h, dev, kdir, auto), (h, 'cpu', kdir)) if auto
+                        else (_cache_key(h, dev, kdir, False),)):
+                mod = _CACHE.get(key)
+                if mod is not None and (not auto or key[1] == dev or mod.auto_device):
+                    return mod
+
+        hdir = mdir / f'h{h:02d}'
+        if not (hdir / 'manifest.json').is_file():
+            raise FileNotFoundError(f'den_apx model files not found in {hdir}. Run den_apx.setup() '
+                                    'to download them:\n\timport mltdm.den_apx as den_apx\n\tden_apx.setup()')
+        fmt = _model_format(mdir)
+        if auto:
+            dev = _auto_device(hdir, fmt, kdir)
+        key = _cache_key(h, dev, kdir, auto)
+        if key in _CACHE:
+            return _CACHE[key]
+        if not (auto and dev != 'cpu'):
+            mod = _load(hdir, h, fmt, dev)
+        else:
+            try:
+                mod = _load(hdir, h, fmt, dev)
+            except Exception as e:  # noqa: BLE001  auto: CUDA load failed -> CPU
+                key = (h, 'cpu', kdir)
+                mod = _CACHE.get(key)
+                if mod is None:
+                    mod = _load(hdir, h, fmt, 'cpu')
+                mod.auto_device = True           # marks the CPU fallback for the fast path
+                print(f'den_apx: could not load horizon {h} on CUDA ({_err_line(e)}); '
+                      'using the CPU for it.')
+            else:
+                mod.auto_device = True
+        _CACHE[key] = mod
+        return mod
 
 
-def clear_cache() -> None:
-    """Drop all cached models (and the remembered 'auto' device choice)."""
-    _CACHE.clear()
-    _AUTO_DEVICE.clear()
+def clear_cache(h=None, device=None) -> None:
+    """Drop cached models (and the remembered 'auto' device choice).
+
+    With no arguments everything is dropped and the next ``device='auto'``
+    load probes CUDA again. ``h`` and/or ``device`` drop only the matching
+    models (``device`` 'cpu' or 'cuda'; the 'auto' choice is kept).
+    """
+    with _LOCK:
+        if h is None and device is None:
+            _CACHE.clear()
+            _AUTO_DEVICE.clear()
+            return
+        hh = None if h is None else _check_horizon(h)
+        dd = None if device is None else _norm_device(device)
+        for key in list(_CACHE):
+            if (hh is None or key[0] == hh) and (dd is None or key[1] == dd):
+                del _CACHE[key]

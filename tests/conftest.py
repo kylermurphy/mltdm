@@ -4,7 +4,10 @@ Markers (registered in pyproject.toml [tool.pytest.ini_options]):
   network     needs internet access; skipped unless ``-m network`` is given
               or MLTDM_RUN_NETWORK=1 is set
   slow        takes more than about a minute
-  needs_model needs the unpacked den_apx model (``den_apx.setup()``); skipped if absent
+  needs_model needs the unpacked den_apx model (``den_apx.setup()``); skipped if absent.
+              Horizons checked: the marker's arguments (``needs_model(0, 48)``), else the
+              test's ``h`` parameter, else all of GOLDEN_HORIZONS; a test is skipped if any
+              of them has no manifest.json (partial installs skip instead of erroring).
 """
 import os
 from pathlib import Path
@@ -17,12 +20,25 @@ DATA = Path(__file__).parent / "data"
 GOLDEN_HORIZONS = (0, 6, 24, 48)
 
 
-def apx_model_available() -> bool:
+def apx_model_available(horizons=()) -> bool:
+    """VERSION.json and the manifest of each horizon in ``horizons`` exist."""
     try:
         from mltdm.den_apx.apx_model import model_dir
-        return (model_dir() / "VERSION.json").is_file()
+        mdir = model_dir()
+        return (mdir / "VERSION.json").is_file() and all((mdir / f"h{int(h):02d}" / "manifest.json").is_file() for h in horizons)
     except Exception:
         return False
+
+
+def _needed_horizons(item) -> tuple:
+    mark = item.get_closest_marker("needs_model")
+    if mark is not None and mark.args:
+        return tuple(mark.args)
+    params = getattr(getattr(item, "callspec", None), "params", {})
+    h = params.get("h")
+    if isinstance(h, (int, np.integer)) and not isinstance(h, bool):
+        return (int(h),)
+    return GOLDEN_HORIZONS
 
 
 def network_selected(config) -> bool:
@@ -39,11 +55,16 @@ def pytest_collection_modifyitems(config, items):
         for it in items:
             if "network" in it.keywords:
                 it.add_marker(skip_net)
-    if any("needs_model" in it.keywords for it in items) and not apx_model_available():
-        skip = pytest.mark.skip(reason="den_apx model not installed (run den_apx.setup())")
-        for it in items:
-            if "needs_model" in it.keywords:
-                it.add_marker(skip)
+    avail = {}
+    for it in items:
+        if "needs_model" not in it.keywords:
+            continue
+        hs = _needed_horizons(it)
+        if hs not in avail:
+            avail[hs] = apx_model_available(hs)
+        if not avail[hs]:
+            it.add_marker(pytest.mark.skip(
+                reason=f"den_apx model (horizons {list(hs)}) not installed (run den_apx.setup())"))
 
 
 @pytest.fixture(scope="session")

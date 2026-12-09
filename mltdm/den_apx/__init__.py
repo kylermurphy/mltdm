@@ -16,7 +16,11 @@ The prediction engine lives in :mod:`mltdm.den_apx.apx_model`
 
 Note: as in den_fx, ``den_apx.apx_den`` and ``den_apx.setup`` are the class and
 the function; get the modules with ``importlib.import_module('mltdm.den_apx.apx_den')``.
-Importing this package does not access the network or load any model.
+Importing this package loads no model and does not access the network
+itself (importing :mod:`mltdm` resolves the Zenodo link of mltdm.yaml once,
+see :mod:`mltdm.config`); it only prints a hint if the model or the driver
+store is missing. The driver store is built/updated on first use
+(:func:`load_feat`), with network access.
 """
 from pathlib import Path
 
@@ -53,4 +57,17 @@ def _setup_hint(c_dat=None) -> bool:
     return bool(m_f)
 
 
-_setup_hint()
+def _safe_setup_hint(c_dat=None) -> bool:
+    """:func:`_setup_hint` that never raises (a broken configuration must not break the import)."""
+    try:
+        return _setup_hint(c_dat)
+    except Exception as err:            # noqa: BLE001 - e.g. no data_dir in mltdm.yaml
+        try:
+            print(f'den_apx: could not check for the required files ({type(err).__name__}: {err}); '
+                  'check data_dir in mltdm.yaml, then run den_apx.setup().')
+        except Exception:               # noqa: BLE001
+            pass
+        return False
+
+
+_safe_setup_hint()

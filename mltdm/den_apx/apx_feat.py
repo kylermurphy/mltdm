@@ -43,12 +43,38 @@ raw driver values derived from them are stored. The ``drivers`` table is
 always recomputed from the complete raw series (it takes seconds and is
 exact, whereas the 13-day F10.7 EWMA would need a warm-up of ~220 days to
 agree to 1e-5).
+
+``prelim`` marks driver rows at or after the availability of the earliest
+near-real-time raw value (Kyoto real-time Dst, CelesTrak F10.7).
+``prelim=False`` does **not** mean final: the most recent OMNI2 Dst is
+itself quick-look data and can be revised; :func:`update_feat` picks up
+such revisions (and provisional -> final replacements) when it re-streams
+OMNI2.
+
+Updates and robustness
+----------------------
+* :func:`load_feat` runs :func:`update_feat` only when a newer driver row
+  can exist and not again within :data:`UPDATE_MIN_INTERVAL` (10 min); a
+  failed update warns and the existing store is used.
+* :func:`update_feat` throttles each source (unless ``force=True``):
+  OMNI2 every :data:`OMNI2_MIN_INTERVAL` (6 h; retried after
+  :data:`OMNI2_RETRY_INTERVAL`, 1 h, if the last OMNI2 fetch failed),
+  Kyoto provisional every :data:`KYOTO_PROV_MIN_INTERVAL` (6 h), CelesTrak
+  every :data:`CELESTRAK_MIN_INTERVAL` (3 h), Kyoto real-time on every
+  update. Use ``update_feat(force=True)`` to fetch everything now.
+* Builds and updates hold the lock file ``<store>.lock`` (stale after
+  :data:`LOCK_STALE`); an update finding it held is skipped, a build waits.
+  The store is written to a temporary file and replaced atomically.
 """
 from __future__ import annotations
 
+import contextlib
+import glob
 import json
 import os
+import socket
 import tempfile
+import time
 import warnings
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -110,6 +136,30 @@ _COMPLEVEL = 2          # as den_fx
 #: load_feat does not update again if the store was updated for a time
 #: within this interval of the time now needed (avoids an update per call)
 UPDATE_MIN_INTERVAL = pd.Timedelta("10min")
+
+#: update_feat per-source throttle (ignored with ``force=True``): OMNI2 is
+#: re-streamed at most this often
+OMNI2_MIN_INTERVAL = pd.Timedelta("6h")
+#: ... but retried after this if the last OMNI2 fetch failed (meta ``omni2_ok`` False)
+OMNI2_RETRY_INTERVAL = pd.Timedelta("1h")
+#: update_feat per-source throttle for Kyoto provisional Dst (changes about monthly);
+#: Kyoto real-time Dst is fetched on every update
+KYOTO_PROV_MIN_INTERVAL = pd.Timedelta("6h")
+#: update_feat per-source throttle for CelesTrak F10.7
+CELESTRAK_MIN_INTERVAL = pd.Timedelta("3h")
+
+#: a store lock file (``<store>.lock``) older than this is stale (crashed process)
+LOCK_STALE = pd.Timedelta("30min")
+#: build_feat waits at most this long for another process holding the lock
+LOCK_WAIT = pd.Timedelta("10min")
+_LOCK_POLL_S = 2.0
+#: ``<store>.*.tmp`` files (crashed writes) older than this are removed
+TMP_MAX_AGE = pd.Timedelta("1h")
+#: os.replace attempts on PermissionError (Windows: store open elsewhere)
+REPLACE_TRIES = 10
+
+#: load_feat: time of the last failed update attempt per store (this session)
+_last_failed_update: dict = {}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -285,8 +335,41 @@ def build_features(df: pd.DataFrame, table: pd.DataFrame, horizon_h: float = 0,
 # ─────────────────────────────────────────────────────────────────────────────
 # Features for den_apx
 # ─────────────────────────────────────────────────────────────────────────────
+def _special_time(x):
+    """"now" / "today" (case-insensitive) -> naive UTC Timestamp; anything else unchanged.
+
+    pandas parses these strings as *local* time; den_apx times are UTC.
+    """
+    if isinstance(x, str):
+        s = x.strip().lower()
+        if s == "now":
+            return _utcnow()
+        if s == "today":
+            return _utcnow().normalize()
+    return x
+
+
+def _sub_special(vals):
+    """Apply :func:`_special_time` to a scalar, list, array, Series or Index of times."""
+    if isinstance(vals, str):
+        return _special_time(vals)
+    if isinstance(vals, (pd.Series, pd.Index)):
+        if vals.dtype == object or pd.api.types.is_string_dtype(vals.dtype):
+            return vals.astype(object).map(_special_time)
+        return vals
+    if isinstance(vals, np.ndarray):
+        if vals.dtype.kind in "OU":
+            out = np.empty(vals.shape, dtype=object)
+            out.ravel()[:] = [_special_time(v) for v in vals.ravel()]
+            return out
+        return vals
+    if isinstance(vals, (list, tuple)):
+        return [_special_time(v) for v in vals]
+    return vals
+
+
 def _naive_utc(times) -> pd.DatetimeIndex:
-    t = pd.DatetimeIndex(pd.to_datetime(np.atleast_1d(np.asarray(times))))
+    t = pd.DatetimeIndex(pd.to_datetime(np.atleast_1d(np.asarray(_sub_special(times)))))
     if t.tz is not None:
         t = t.tz_convert("UTC").tz_localize(None)
     return t.astype("datetime64[ns]")
@@ -597,6 +680,11 @@ def _utcnow() -> pd.Timestamp:
     return pd.Timestamp.now(tz="UTC").tz_localize(None).as_unit("ns")
 
 
+def _sleep(seconds: float) -> None:
+    """time.sleep (module level so tests can monkeypatch it)."""
+    time.sleep(seconds)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Raw-series assembly
 # ─────────────────────────────────────────────────────────────────────────────
@@ -620,58 +708,119 @@ def _apply_source(cur: pd.DataFrame, new: pd.DataFrame, tcol: str, vcol: str,
     return out.sort_values(tcol).reset_index(drop=True)
 
 
+def _apply_omni2(cur: pd.DataFrame, new: pd.DataFrame, tcol: str, vcol: str, lo) -> pd.DataFrame:
+    """Merge OMNI2 values year by year.
+
+    Each year Y with valid values is authoritative over [max(Jan 1 of Y,
+    ``lo``), its last valid value]. Years without values (file missing,
+    404, not yet published) leave the stored rows of that year untouched.
+    """
+    new = new[[tcol, vcol]].dropna()
+    if len(new) == 0:
+        return cur
+    years = pd.DatetimeIndex(new[tcol]).year
+    for y in np.unique(years):
+        a = max(pd.Timestamp(year=int(y), month=1, day=1), pd.Timestamp(lo))
+        cur = _apply_source(cur, new[years == y], tcol, vcol, "omni2", lo=a)
+    return cur
+
+
+def _apply_months(cur: pd.DataFrame, new: pd.DataFrame, tcol: str, vcol: str,
+                  src: str) -> pd.DataFrame:
+    """Merge a monthly-file source (Kyoto) per contiguous run of returned months.
+
+    Each run of consecutive months with valid values is authoritative over
+    [its first, its last valid value]; stored rows in months that were not
+    returned (403/404, not served any more) are kept.
+    """
+    new = new[[tcol, vcol]].dropna().sort_values(tcol)
+    if len(new) == 0:
+        return cur
+    t = pd.DatetimeIndex(new[tcol])
+    mi = np.asarray(t.year * 12 + t.month, dtype=np.int64)
+    run = np.r_[0, np.cumsum(np.diff(mi) > 1)]
+    for r in np.unique(run):
+        cur = _apply_source(cur, new[run == r], tcol, vcol, src)
+    return cur
+
+
 def _last_of(cur, tcol, sources):
     x = cur.loc[cur["src"].isin(sources), tcol]
     return pd.Timestamp(x.max()) if len(x) else None
 
 
-def _assemble(raw_dst, raw_f107, sdate, edate, omni_from, local_dir=None):
+def _assemble(raw_dst, raw_f107, sdate, edate, omni_from, local_dir=None,
+              omni_required=True, skip=(), status=None):
     """Update the raw series from all sources over [omni_from, edate].
 
-    1. OMNI2 is streamed from ``omni_from`` to ``edate``; it is authoritative
-       from ``omni_from`` to its last valid value (new values, revisions and
-       replacements of near-real-time values).
+    1. OMNI2 is streamed from ``omni_from`` to ``edate``; each year it
+       returns is authoritative from Jan 1 (or ``omni_from``) to its last
+       valid value (new values, revisions and replacements of
+       near-real-time values). If the fetch fails: ``omni_required`` ->
+       raise; else warn and keep the stored values (the near-real-time
+       sources then fill the times after the last stored OMNI2 value).
     2. Kyoto provisional Dst fills the hours after the last OMNI2 Dst, then
        Kyoto real-time Dst the hours after the last OMNI2/provisional value;
-       CelesTrak F10.7 fills the days after the last OMNI2 F10.7. Each is
-       authoritative over the span it returns; older values beyond that span
-       (e.g. real-time months no longer served) are kept.
+       each run of returned months is authoritative over its span. CelesTrak
+       F10.7 fills the days after the last OMNI2 F10.7 (authoritative over
+       the span it returns). Older values beyond that (e.g. real-time months
+       no longer served) are kept.
+
+    Sources in ``skip`` are not fetched (their stored values are kept).
+    ``status`` (dict), if given, receives per source ``{"ok": bool,
+    "error": str or None}`` for every fetch attempted.
     """
+    status = {} if status is None else status
     sdate, edate = pd.Timestamp(sdate), pd.Timestamp(edate)
     omni_from = max(pd.Timestamp(omni_from), sdate)
     rd = raw_dst.copy()
     rf = raw_f107.copy()
 
-    om = _fetch_omni2(omni_from, edate, local_dir)
-    om = om[(om["DateTime"] >= omni_from) & (om["DateTime"] <= edate)]
-    od = om[["DateTime", "Dst"]]
-    of = daily_from_hourly(pd.Series(om["F107"].to_numpy(), index=pd.DatetimeIndex(om["DateTime"])))
-    of = pd.DataFrame({"Date": of.index.astype("datetime64[ns]"), "F107": of.to_numpy()})
-    rd = _apply_source(rd, od, "DateTime", "Dst", "omni2", lo=omni_from)
-    rf = _apply_source(rf, of, "Date", "F107", "omni2", lo=omni_from.normalize())
+    if "omni2" not in skip:
+        om = None
+        try:
+            om = _fetch_omni2(omni_from, edate, local_dir)
+        except Exception as err:            # noqa: BLE001 - non-fatal in updates, recorded
+            if omni_required:
+                raise
+            status["omni2"] = {"ok": False, "error": f"{type(err).__name__}: {err}"}
+            warnings.warn(f"omni2: could not fetch {omni_from} .. {edate} ({err}); keeping the "
+                          f"stored OMNI2 values and filling the times after them from the "
+                          f"near-real-time sources (prelim)", stacklevel=3)
+        if om is not None:
+            status["omni2"] = {"ok": True, "error": None}
+            om = om[(om["DateTime"] >= omni_from) & (om["DateTime"] <= edate)]
+            od = om[["DateTime", "Dst"]]
+            of = daily_from_hourly(pd.Series(om["F107"].to_numpy(),
+                                             index=pd.DatetimeIndex(om["DateTime"])))
+            of = pd.DataFrame({"Date": of.index.astype("datetime64[ns]"), "F107": of.to_numpy()})
+            rd = _apply_omni2(rd, od, "DateTime", "Dst", omni_from)
+            rf = _apply_omni2(rf, of, "Date", "F107", omni_from.normalize())
 
     # Dst tail: provisional, then real-time
     hour = pd.Timedelta(hours=1)
     now = _utcnow()
     for src, fetch, higher in (("kyoto_prov", _fetch_kyoto_prov, ("omni2",)),
                                ("kyoto_rt", _fetch_kyoto_rt, ("omni2", "kyoto_prov"))):
+        if src in skip:
+            continue
         last = _last_of(rd, "DateTime", higher)
         start = (last + hour) if last is not None else sdate
         if start > edate:
             continue
-        new = _try_fetch(fetch, src, start, edate)
+        new = _try_fetch(fetch, src, start, edate, status)
         if new is None:
             continue
         new = new[(new["DateTime"] >= start) & (new["DateTime"] <= edate)
                   & (new["DateTime"] + hour <= now)]          # completed hours only
-        rd = _apply_source(rd, new, "DateTime", "Dst", src)
+        rd = _apply_months(rd, new, "DateTime", "Dst", src)
 
     # F10.7 tail: CelesTrak observed
     day = pd.Timedelta(days=1)
     last = _last_of(rf, "Date", ("omni2",))
     start = (last + day) if last is not None else sdate.normalize()
-    if start <= edate:
-        new = _try_fetch(_fetch_f107_rt, "celestrak", start, edate)
+    if start <= edate and "celestrak" not in skip:
+        new = _try_fetch(_fetch_f107_rt, "celestrak", start, edate, status)
         if new is not None:
             new = new[(new["Date"] >= start) & (new["Date"] <= edate)]
             rf = _apply_source(rf, new, "Date", "F107", "celestrak")
@@ -681,18 +830,24 @@ def _assemble(raw_dst, raw_f107, sdate, edate, omni_from, local_dir=None):
     return _clean_raw(rd, "DateTime", "Dst"), _clean_raw(rf, "Date", "F107")
 
 
-def _try_fetch(fetch, src, sdate, edate):
+def _try_fetch(fetch, src, sdate, edate, status=None):
     """Call a near-real-time fetcher; on a network/server error warn and return None.
 
     A failing near-real-time source must not prevent building or updating the
-    archive part of the store; the next update fills the gap.
+    archive part of the store; the next update fills the gap. ``status``
+    (dict), if given, receives ``status[src] = {"ok": ..., "error": ...}``.
     """
     try:
-        return fetch(sdate, edate)
+        out = fetch(sdate, edate)
     except (RuntimeError, OSError, ValueError, requests.exceptions.RequestException) as err:
+        if status is not None:
+            status[src] = {"ok": False, "error": f"{type(err).__name__}: {err}"}
         warnings.warn(f"{src}: could not fetch {sdate} .. {edate} ({err}); "
                       f"continuing without it", stacklevel=3)
         return None
+    if status is not None:
+        status[src] = {"ok": True, "error": None}
+    return out
 
 
 def _clean_raw(df, tcol, vcol):
@@ -741,8 +896,15 @@ def _diff_drivers(old, new):
             "changed": int(ch.sum())}
 
 
+def _no_counts(reason: str) -> dict:
+    """update_feat result when nothing was done."""
+    z = {"added": 0, "removed": 0, "replaced": 0, "revised": 0}
+    return {"raw_dst": dict(z, replaced_from={}), "raw_f107": dict(z, replaced_from={}),
+            "drivers": {"added": 0, "removed": 0, "changed": 0}, "skipped": reason}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
-# HDF store
+# HDF store: path, lock, read, write
 # ─────────────────────────────────────────────────────────────────────────────
 def store_path(path=None) -> Path:
     """The feature store: ``path`` or ``data_dir/apx_feat.hdf`` (mltdm.yaml ``apx_feat``)."""
@@ -759,12 +921,87 @@ def _version() -> str:
         return getattr(mltdm, "__version__", "unknown")
 
 
+def _lock_path(path) -> Path:
+    path = Path(path)
+    return path.with_name(path.name + ".lock")
+
+
+def _lock_stale(lock: Path) -> bool:
+    try:
+        age = time.time() - lock.stat().st_mtime
+    except OSError:
+        return False
+    return age > LOCK_STALE.total_seconds()
+
+
+def _acquire_lock(lock: Path) -> bool:
+    """Create ``lock`` exclusively (True), or False if another process holds it.
+
+    A lock older than :data:`LOCK_STALE` (a crashed process) is removed and
+    taken over.
+    """
+    for _ in range(2):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            pass
+        except PermissionError:
+            if not lock.exists():        # e.g. read-only folder: a real error
+                raise
+        else:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps({"pid": os.getpid(), "host": socket.gethostname(),
+                                    "time": str(_utcnow())}))
+            return True
+        if not _lock_stale(lock):
+            return False
+        print(f"Removing stale lock {lock} (older than {LOCK_STALE})")
+        try:
+            os.remove(lock)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+    return False
+
+
+def _release_lock(lock: Path) -> None:
+    try:
+        os.remove(lock)
+    except OSError:
+        pass
+
+
+def _lock_owner(lock: Path) -> str:
+    try:
+        return lock.read_text()
+    except OSError:
+        return "?"
+
+
+@contextlib.contextmanager
+def _readable(path):
+    """Turn a failure to read the HDF store into a clear RuntimeError."""
+    try:
+        yield
+    except (FileNotFoundError, PermissionError):
+        raise
+    except Exception as err:            # noqa: BLE001 - PyTables / HDF5 / missing keys
+        txt = str(err).strip()
+        txt = txt.splitlines()[-1] if txt else ""          # HDF5 traces are long; full one chained
+        raise RuntimeError(
+            f"den_apx driver store {path} is unreadable ({type(err).__name__}: {txt}). "
+            f"Restore {Path(path).name}.bak if present (setup(force=True) creates one) or run "
+            f"build_feat() to rebuild the store.") from err
+
+
 def _read_store(path):
-    with pd.HDFStore(path, mode="r") as st:
-        rd = st["raw_dst"]
-        rf = st["raw_f107"]
-        drv = st["drivers"].set_index("T")
-        meta = json.loads(st["meta"]["json"].iloc[0])
+    with _readable(path):
+        with pd.HDFStore(path, mode="r") as st:
+            rd = st["raw_dst"]
+            rf = st["raw_f107"]
+            drv = st["drivers"].set_index("T")
+            meta = json.loads(st["meta"]["json"].iloc[0])
     for df, c in ((rd, "src"), (rf, "src")):
         df[c] = df[c].astype(str).astype(object)
     return rd, rf, drv, meta
@@ -772,14 +1009,45 @@ def _read_store(path):
 
 def read_meta(path=None) -> dict:
     """The store's ``meta`` record (dict)."""
-    with pd.HDFStore(store_path(path), mode="r") as st:
-        return json.loads(st["meta"]["json"].iloc[0])
+    path = store_path(path)
+    with _readable(path):
+        with pd.HDFStore(path, mode="r") as st:
+            return json.loads(st["meta"]["json"].iloc[0])
+
+
+def _clean_tmp(path: Path) -> None:
+    """Remove ``<store>.*.tmp`` files older than :data:`TMP_MAX_AGE` (from crashed writes)."""
+    cut = time.time() - TMP_MAX_AGE.total_seconds()
+    for p in path.parent.glob(glob.escape(path.name) + ".*.tmp"):
+        try:
+            if p.stat().st_mtime < cut:
+                p.unlink()
+        except OSError:
+            pass
+
+
+def _replace(tmp, path: Path) -> None:
+    """os.replace, retried on PermissionError (Windows: file open in another process)."""
+    last = None
+    for i in range(REPLACE_TRIES):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as err:
+            last = err
+            if i < REPLACE_TRIES - 1:
+                _sleep(min(0.3 * (i + 1), 1.0))
+    raise PermissionError(
+        f"could not replace {path} ({REPLACE_TRIES} attempts): another process (another Python "
+        f"session, an HDF viewer, ...) may have the file open. Close it and retry. "
+        f"({last})") from last
 
 
 def _write_store(path, raw_dst, raw_f107, drivers, meta):
     """Write all keys to a temporary file in the same folder, then replace ``path``."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _clean_tmp(path)
     fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
     os.close(fd)
     try:
@@ -796,7 +1064,9 @@ def _write_store(path, raw_dst, raw_f107, drivers, meta):
             if len(txt) > _META_LEN:
                 raise ValueError("meta record too long")
             st.put("meta", pd.DataFrame({"json": [txt]}), min_itemsize={"json": _META_LEN}, **kw)
-        os.replace(tmp, path)
+        with open(tmp, "rb+") as f:          # on disk before it replaces the store
+            os.fsync(f.fileno())
+        _replace(tmp, path)
     except BaseException:
         try:
             os.remove(tmp)
@@ -819,8 +1089,8 @@ def _meta(raw_dst, raw_f107, drivers, sdate, edate, old=None, counts=None):
         "feature_settings": asdict(SETTINGS),
         "driver_columns": list(DRIVER_COLUMNS),
         "archive_sources": list(ARCHIVE_SOURCES),
-        "sdate": str(pd.Timestamp(sdate)),
-        "edate": str(pd.Timestamp(edate)),
+        "sdate": str(_naive_utc(sdate)[0]),
+        "edate": str(min(_naive_utc(edate)[0], now)),      # never in the future
         "coverage_start": str(drivers.index.min()) if len(drivers) else None,
         "coverage_end": str(drivers.index.max()) if len(drivers) else None,
         "prelim_start": str(pr.min()) if len(pr) else None,
@@ -838,20 +1108,83 @@ def _meta(raw_dst, raw_f107, drivers, sdate, edate, old=None, counts=None):
     return meta
 
 
+def _fetch_meta(meta: dict, status: dict, edate, now) -> dict:
+    """Record per-source fetch results in ``meta``.
+
+    ``last_fetch[src] = {"time", "edate"}`` of the last successful fetch;
+    ``omni2_ok`` (state of the last OMNI2 fetch attempt), ``last_omni2_fetch``
+    (time of the last successful one) and ``last_omni2_error`` (time and
+    message of the last failure, kept after later successes).
+    """
+    lf = dict(meta.get("last_fetch") or {})
+    for src, st in status.items():
+        if st["ok"]:
+            lf[src] = {"time": str(now), "edate": str(edate)}
+    meta["last_fetch"] = lf
+    if "omni2" in status:
+        meta["omni2_ok"] = bool(status["omni2"]["ok"])
+        meta["last_omni2_attempt"] = {"time": str(now), "edate": str(edate)}
+        if status["omni2"]["ok"]:
+            meta["last_omni2_fetch"] = str(now)
+        else:
+            meta["last_omni2_error"] = f"{now}: {status['omni2']['error']}"[:500]
+    meta.setdefault("omni2_ok", None)
+    meta.setdefault("last_omni2_fetch", None)
+    meta.setdefault("last_omni2_error", None)
+    return meta
+
+
+def _throttled(meta0: dict, src: str, interval: pd.Timedelta, edate, now) -> bool:
+    """True if ``src`` was fetched successfully less than ``interval`` ago for this request.
+
+    The earlier fetch counts only if its window reached what this request
+    needs as of that fetch time (``fetch edate >= min(edate, fetch time)``),
+    so a request beyond an earlier, shorter window is always fetched.
+    """
+    lf = (meta0.get("last_fetch") or {}).get(src)
+    return _recent(lf, interval, edate, now)
+
+
+def _recent(lf, interval, edate, now) -> bool:
+    """``lf`` = {"time", "edate"} is less than ``interval`` old and its window reached
+    min(``edate``, its time)."""
+    if not lf:
+        return False
+    t, e = pd.Timestamp(lf["time"]), pd.Timestamp(lf["edate"])
+    return (now - t) < interval and e >= min(pd.Timestamp(edate), t)
+
+
+def _omni2_throttled(meta0: dict, edate, now) -> bool:
+    """OMNI2 throttle: :data:`OMNI2_MIN_INTERVAL` after a successful fetch; after a
+    failed one (meta ``omni2_ok`` False) a retry after :data:`OMNI2_RETRY_INTERVAL`."""
+    if meta0.get("omni2_ok") is False:
+        return _recent(meta0.get("last_omni2_attempt"), OMNI2_RETRY_INTERVAL, edate, now)
+    return _throttled(meta0, "omni2", OMNI2_MIN_INTERVAL, edate, now)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Build, update, load
+# ─────────────────────────────────────────────────────────────────────────────
 def build_feat(sdate=DEFAULT_SDATE, edate=None, path=None, local_dir=None) -> Path:
     """Build the driver-feature store from scratch.
 
     Streams OMNI2 (Dst, F10.7) from ``sdate`` to ``edate``, fills the times
     after the last OMNI2 value from Kyoto provisional and real-time Dst and
     CelesTrak F10.7, computes the ``drivers`` table and writes the store
-    atomically.
+    atomically. An OMNI2 failure is fatal here (a store without OMNI2 is of
+    no use); near-real-time source failures only warn.
+
+    The build holds the lock file ``<store>.lock``. If another process holds
+    it, the build waits (up to :data:`LOCK_WAIT`); if the store did not
+    exist and the other process creates it meanwhile, that store is used.
 
     Parameters
     ----------
     sdate : str or datetime
         Start of the raw series (default 1995-01-01, as in REF training).
     edate : str or datetime, optional
-        End (default: now, UTC).
+        End (default: now, UTC). tz-aware times are converted to UTC;
+        "now" / "today" are UTC.
     path : str or Path, optional
         Store file; default ``data_dir/apx_feat.hdf``.
     local_dir : str, optional
@@ -862,43 +1195,119 @@ def build_feat(sdate=DEFAULT_SDATE, edate=None, path=None, local_dir=None) -> Pa
     Path of the store.
     """
     path = store_path(path)
-    sdate = pd.Timestamp(sdate)
-    edate = _utcnow() if edate is None else pd.Timestamp(edate)
-    print(f"Building den_apx driver store {path} for {sdate} .. {edate}")
-    rd, rf = _assemble(_empty_raw_dst(), _empty_raw_f107(), sdate, edate, sdate, local_dir)
-    drv = drivers_from_raw(rd, rf)
-    meta = _meta(rd, rf, drv, sdate, edate)
-    _write_store(path, rd, rf, drv, meta)
-    _log_summary(meta)
-    return path
+    sdate = _naive_utc(sdate)[0]
+    edate = _utcnow() if edate is None else _naive_utc(edate)[0]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock = _lock_path(path)
+    existed = path.is_file()
+    deadline = time.monotonic() + LOCK_WAIT.total_seconds()
+    waited = False
+    while not _acquire_lock(lock):
+        if not existed and path.is_file():
+            print(f"{path} was built by another process")
+            return path
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"{lock} is held by another process ({_lock_owner(lock)}) for more "
+                               f"than {LOCK_WAIT}; remove it if that process is gone")
+        if not waited:
+            print(f"Waiting for another process to release {lock} ({_lock_owner(lock)})")
+            waited = True
+        _sleep(_LOCK_POLL_S)
+    try:
+        if waited and not existed and path.is_file():
+            print(f"{path} was built by another process")
+            return path
+        print(f"Building den_apx driver store {path} for {sdate} .. {edate}")
+        status = {}
+        rd, rf = _assemble(_empty_raw_dst(), _empty_raw_f107(), sdate, edate, sdate, local_dir,
+                           omni_required=True, status=status)
+        drv = drivers_from_raw(rd, rf)
+        meta = _fetch_meta(_meta(rd, rf, drv, sdate, edate), status, edate, _utcnow())
+        _write_store(path, rd, rf, drv, meta)
+        _log_summary(meta)
+        return path
+    finally:
+        _release_lock(lock)
 
 
-def update_feat(edate=None, path=None, local_dir=None) -> dict:
+def update_feat(edate=None, path=None, local_dir=None, force: bool = False) -> dict:
     """Update the store: replace near-real-time values by archive data, extend to ``edate``.
 
     1. Load the store.
     2. Re-stream OMNI2 for every year from min(year of the earliest non-OMNI2
        raw value, year after the last OMNI2 value, year of ``edate`` - 1) to
        the year of ``edate``, and overwrite every raw value OMNI2 now
-       provides (replacing near-real-time values and picking up OMNI2
-       revisions of its own quick-look values).
+       provides, year by year (replacing near-real-time values and picking
+       up OMNI2 revisions of its own quick-look values). Years OMNI2 does not
+       return keep their stored values. If OMNI2 cannot be reached, a
+       warning is issued and the update continues with the near-real-time
+       sources after the last stored OMNI2 value (meta ``omni2_ok`` False;
+       the next successful update replaces them).
     3. Fill and extend from Kyoto provisional / real-time Dst and CelesTrak
        F10.7 up to ``edate`` (default now).
     4. Recompute the whole ``drivers`` table from the raw series (exact; see
        the module docstring), write atomically, and log what changed.
 
+    Per-source throttle (unless ``force=True``): OMNI2 is re-streamed at
+    most every :data:`OMNI2_MIN_INTERVAL` (6 h), or after
+    :data:`OMNI2_RETRY_INTERVAL` (1 h) if the last OMNI2 fetch failed;
+    Kyoto provisional Dst at most every :data:`KYOTO_PROV_MIN_INTERVAL`
+    (6 h), CelesTrak at most every :data:`CELESTRAK_MIN_INTERVAL` (3 h);
+    Kyoto real-time Dst on every update. A source is throttled only if its
+    last fetch already covered this request's ``edate`` (as of that
+    fetch); a skipped source keeps its stored values. ``force=True``
+    fetches every source now.
+
+    If another process holds the store lock ``<store>.lock`` (it is
+    updating), nothing is done: a message is printed and the result has
+    zero counts and ``"skipped"``.
+
+    Parameters
+    ----------
+    edate : str or datetime, optional
+        End (default now, UTC; tz-aware converted, "now"/"today" are UTC).
+        The store is never truncated: an earlier ``edate`` than the stored
+        one is raised to it.
+    path, local_dir : as :func:`build_feat`.
+    force : bool
+        Fetch every source, ignoring the per-source throttle.
+
     Returns
     -------
     dict of counts: ``raw_dst`` / ``raw_f107`` (added, removed, replaced,
-    revised, replaced_from) and ``drivers`` (added, removed, changed).
+    revised, replaced_from) and ``drivers`` (added, removed, changed); plus
+    ``skipped`` (reason) when nothing was done.
     """
     path = store_path(path)
     if not path.is_file():
         raise FileNotFoundError(f"{path} not found; run build_feat() first")
+    lock = _lock_path(path)
+    if not _acquire_lock(lock):
+        print(f"{path} is being updated by another process ({_lock_owner(lock)}); "
+              f"update skipped, using the store as it is")
+        return _no_counts("locked by another process")
+    try:
+        return _update(path, edate, local_dir, force)
+    finally:
+        _release_lock(lock)
+
+
+def _update(path, edate, local_dir, force):
     rd0, rf0, drv0, meta0 = _read_store(path)
+    now = _utcnow()
     sdate = pd.Timestamp(meta0.get("sdate", DEFAULT_SDATE))
-    edate = _utcnow() if edate is None else pd.Timestamp(edate)
-    edate = max(edate, pd.Timestamp(meta0.get("edate", edate)))    # never truncate the store
+    edate = now if edate is None else _naive_utc(edate)[0]
+    old_e = pd.Timestamp(meta0["edate"]) if meta0.get("edate") else edate
+    edate = max(edate, old_e)                   # never truncate the store
+
+    skip = set()
+    if not force:
+        if _omni2_throttled(meta0, edate, now):
+            skip.add("omni2")
+        if _throttled(meta0, "kyoto_prov", KYOTO_PROV_MIN_INTERVAL, edate, now):
+            skip.add("kyoto_prov")
+        if _throttled(meta0, "celestrak", CELESTRAK_MIN_INTERVAL, edate, now):
+            skip.add("celestrak")
 
     years = [edate.year - 1]
     nd = rd0.loc[rd0["src"] != "omni2", "DateTime"]
@@ -910,14 +1319,24 @@ def update_feat(edate=None, path=None, local_dir=None) -> dict:
                     (rf0.loc[rf0["src"] == "omni2", "Date"], pd.Timedelta(days=1))):
         years.append((pd.Timestamp(x.max()) + step).year if len(x) else sdate.year)
     omni_from = max(pd.Timestamp(year=min(years), month=1, day=1), sdate)
-    print(f"Updating den_apx driver store {path} to {edate} (OMNI2 from {omni_from.year})")
+    om_txt = (f"OMNI2 from {omni_from.year}" if "omni2" not in skip
+              else "OMNI2 skipped, fetched within "
+                   f"{OMNI2_RETRY_INTERVAL if meta0.get('omni2_ok') is False else OMNI2_MIN_INTERVAL}")
+    if "kyoto_prov" in skip:
+        om_txt += f"; Kyoto provisional skipped, fetched within {KYOTO_PROV_MIN_INTERVAL}"
+    if "celestrak" in skip:
+        om_txt += f"; CelesTrak skipped, fetched within {CELESTRAK_MIN_INTERVAL}"
+    print(f"Updating den_apx driver store {path} to {edate} ({om_txt})")
 
-    rd, rf = _assemble(rd0, rf0, sdate, edate, omni_from, local_dir)
+    status = {}
+    rd, rf = _assemble(rd0, rf0, sdate, edate, omni_from, local_dir,
+                       omni_required=False, skip=skip, status=status)
     drv = drivers_from_raw(rd, rf)
     counts = {"raw_dst": _diff_raw(rd0, rd, "DateTime", "Dst"),
               "raw_f107": _diff_raw(rf0, rf, "Date", "F107"),
               "drivers": _diff_drivers(drv0, drv)}
     meta = _meta(rd, rf, drv, sdate, edate, old=meta0, counts=counts)
+    meta = _fetch_meta(meta, status, edate, now)
     _write_store(path, rd, rf, drv, meta)
     c = counts
     print(f"Dst values: {c['raw_dst']['added']} added, {c['raw_dst']['replaced']} replaced "
@@ -935,7 +1354,30 @@ def update_feat(edate=None, path=None, local_dir=None) -> dict:
 def _log_summary(meta):
     print(f"Drivers T = {meta['coverage_start']} .. {meta['coverage_end']} "
           f"({meta['n_drivers']} rows, {meta['n_prelim']} prelim); "
-          f"last OMNI2 Dst {meta['last_omni2_dst']}, F10.7 {meta['last_omni2_f107']}")
+          f"last OMNI2 Dst {meta['last_omni2_dst']}, F10.7 {meta['last_omni2_f107']}"
+          + ("" if meta.get("omni2_ok", True) is not False
+             else f"; OMNI2 unavailable ({meta.get('last_omni2_error')})"))
+
+
+def _needs_update(meta: dict, edate, now, key: str) -> bool:
+    """load_feat: is an update worth trying for a request ending at ``edate``?
+
+    Only if a newer driver row can exist (floor(min(edate, now), 'h') >
+    coverage end), the last update was for a time more than
+    :data:`UPDATE_MIN_INTERVAL` before min(edate, now), and the last failed
+    attempt (this session) was more than :data:`UPDATE_MIN_INTERVAL` ago.
+    """
+    need = min(edate, now)
+    cov_end = pd.Timestamp(meta["coverage_end"]) if meta.get("coverage_end") else None
+    if cov_end is not None and need.floor("h") <= cov_end:
+        return False
+    last = [pd.Timestamp(meta[k]) for k in ("edate", "update_time") if meta.get(k)]
+    if last and need <= min(last) + UPDATE_MIN_INTERVAL:
+        return False
+    failed = _last_failed_update.get(key)
+    if failed is not None and now < failed + UPDATE_MIN_INTERVAL:
+        return False
+    return True
 
 
 def load_feat(sdate, edate, update: bool = True, path=None, local_dir=None):
@@ -943,10 +1385,16 @@ def load_feat(sdate, edate, update: bool = True, path=None, local_dir=None):
 
     Reads the ``drivers`` rows with ``T`` in [sdate - 48 h - 2 h, edate]
     (enough for any horizon up to 48 h and the 2 h staleness limit). If the
-    store does not exist it is built (1995 to now). If ``edate`` is beyond the
-    store's coverage, ``update`` is True and the store was last updated for a
-    time more than :data:`UPDATE_MIN_INTERVAL` before min(edate, now),
-    :func:`update_feat` is run first.
+    store does not exist it is built (1995 to now, network access), **also
+    with** ``update=False`` (which only prevents updating an existing
+    store). If ``update`` is True,
+    a newer driver row can exist (floor(min(edate, now), 'h') > coverage
+    end) and the store was last updated for a time more than
+    :data:`UPDATE_MIN_INTERVAL` before min(edate, now), :func:`update_feat`
+    is run first. If that update fails (network, file in use, ...), a
+    warning is issued and the store is used as it is (the coverage checks
+    downstream report what is missing); the next attempt waits
+    :data:`UPDATE_MIN_INTERVAL`.
 
     Returns
     -------
@@ -954,27 +1402,39 @@ def load_feat(sdate, edate, update: bool = True, path=None, local_dir=None):
         ``prelim``, ``src_dst_last``, ``src_f107_last``, ``f107_T``
     report : dict with ``coverage_start``, ``coverage_end`` (whole store),
         ``n_rows``, ``n_prelim`` (in ``table``), ``prelim_start``,
-        ``last_omni2_dst``, ``last_omni2_f107``, ``updated``, ``path``
+        ``last_omni2_dst``, ``last_omni2_f107``, ``omni2_ok``,
+        ``last_omni2_fetch``, ``last_omni2_error``, ``updated``,
+        ``update_error`` (None or the message of a failed update), ``path``
     """
     path = store_path(path)
     sdate = _naive_utc(sdate)[0]
     edate = _naive_utc(edate)[0]
     updated = False
+    upd_err = None
     if not path.is_file():
         build_feat(DEFAULT_SDATE, path=path, local_dir=local_dir)
         updated = True
     meta = read_meta(path)
-    cov_end = pd.Timestamp(meta["coverage_end"]) if meta.get("coverage_end") else None
-    need = min(edate, _utcnow())
-    if (update and not updated and (cov_end is None or edate > cov_end)
-            and need > pd.Timestamp(meta["edate"]) + UPDATE_MIN_INTERVAL):
-        update_feat(path=path, local_dir=local_dir)
-        updated = True
+    now = _utcnow()
+    key = str(Path(path).resolve())
+    if update and not updated and _needs_update(meta, edate, now, key):
+        try:
+            c = update_feat(path=path, local_dir=local_dir)
+        except Exception as err:            # noqa: BLE001 - use the store as it is
+            _last_failed_update[key] = now
+            upd_err = f"{type(err).__name__}: {err}"
+            warnings.warn(f"den_apx: updating the driver store {path} failed ({upd_err}); "
+                          f"using the store as it is (next attempt in {UPDATE_MIN_INTERVAL})",
+                          stacklevel=2)
+        else:
+            _last_failed_update.pop(key, None)
+            updated = not c.get("skipped")
         meta = read_meta(path)
 
     lo = sdate - pd.Timedelta(hours=48) - pd.Timedelta(SETTINGS.max_staleness)
     where = f"T >= Timestamp('{lo}') & T <= Timestamp('{edate}')"
-    tab = pd.read_hdf(path, "drivers", where=where).set_index("T")
+    with _readable(path):
+        tab = pd.read_hdf(path, "drivers", where=where).set_index("T")
     tab.index = pd.DatetimeIndex(tab.index).astype("datetime64[ns]")
     tab = tab.sort_index()
     report = {"path": str(path), "updated": updated,
@@ -982,5 +1442,9 @@ def load_feat(sdate, edate, update: bool = True, path=None, local_dir=None):
               "n_rows": int(len(tab)), "n_prelim": int(tab["prelim"].sum()),
               "prelim_start": meta.get("prelim_start"),
               "last_omni2_dst": meta.get("last_omni2_dst"),
-              "last_omni2_f107": meta.get("last_omni2_f107")}
+              "last_omni2_f107": meta.get("last_omni2_f107"),
+              "omni2_ok": meta.get("omni2_ok"),
+              "last_omni2_fetch": meta.get("last_omni2_fetch"),
+              "last_omni2_error": meta.get("last_omni2_error"),
+              "update_error": upd_err}
     return tab, report

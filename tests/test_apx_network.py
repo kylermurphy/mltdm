@@ -118,13 +118,17 @@ def test_setup_downloads_and_verifies(tmp_path, monkeypatch):
     su = importlib.import_module("mltdm.den_apx.setup")
 
     name = mltdm.c_dat.get("apx_model", "apx_model.tar.gz")
-    url = urljoin(urljoin(mltdm.c_dat["zenodo"], "files/"), name)
+    try:
+        record = su._record_url()       # resolves the DOI if mltdm was imported offline
+    except RuntimeError as err:
+        pytest.skip(str(err))
+    url = urljoin(urljoin(record, "files/"), name)
     try:
         r = requests.head(url, allow_redirects=True, timeout=30)
     except requests.exceptions.RequestException as err:
         pytest.skip(f"Zenodo unreachable ({type(err).__name__})")
     if r.status_code == 404:
-        pytest.skip(f"{name} is not (yet) in the Zenodo record {mltdm.c_dat['zenodo']} (HTTP 404)")
+        pytest.skip(f"{name} is not (yet) in the Zenodo record {record} (HTTP 404)")
     r.raise_for_status()
 
     data = tmp_path / "data"

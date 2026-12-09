@@ -27,6 +27,29 @@ from scipy.io import readsav
 import mltdm
 
 
+_TIMEOUT = 30  # seconds, connect and read timeouts for driver requests
+
+# Retries of the den_apx driver requests (omni2_hourly, kyoto_dst_rt,
+# f107_recent): connection errors, read timeouts and 5xx answers are retried
+# 3 times with exponential backoff; after that a 5xx response is returned and
+# raise_for_status() raises requests.HTTPError as before.
+_RETRY = dict(total=3, backoff_factor=1, status_forcelist=(500, 502, 503, 504),
+              allowed_methods=frozenset({'GET', 'HEAD'}), raise_on_status=False)
+
+
+def _make_session(**retry):
+    from requests.adapters import HTTPAdapter
+    from urllib3.util.retry import Retry
+    s = requests.Session()
+    adapter = HTTPAdapter(max_retries=Retry(**{**_RETRY, **retry}))
+    s.mount('http://', adapter)
+    s.mount('https://', adapter)
+    return s
+
+
+_SESSION = _make_session()
+
+
 # TODO I think this should be it's own submodule
 # TODO it could get quite big as we use more datasets
 
@@ -268,18 +291,25 @@ def omni(http_path: str=mltdm.c_dat['omni'],
     
     return om_dat
 
-def stream_kyoto_dst(url: str):
+def stream_kyoto_dst(url: str, session=None):
     """Stream Kyoto DST data
 
     Parameters
     ----------
     url : str
         URL for Kyoto Dst data 
+    session : requests.Session, optional
+        Session used for the request (default: a plain ``requests.get``).
 
     Returns
     -------
     Pandas dataframe with Datetime and Dst.
     """    
+    return pd.concat(_kyoto_frames(url, session), ignore_index=True)
+
+
+def _kyoto_frames(url, session=None):
+    """Daily DataFrames (DateTime, DST strings) of a Kyoto Dst file; [] if it holds no data."""
     id = (0,3)
     year_yy = (3,5)
     month = (5,7)
@@ -293,7 +323,8 @@ def stream_kyoto_dst(url: str):
 
     l_df = []
 
-    with requests.get(url, stream=True, timeout=30) as r:
+    get = session.get if session is not None else requests.get
+    with get(url, stream=True, timeout=_TIMEOUT) as r:
         r.raise_for_status()
         for line in r.iter_lines():
             if line:
@@ -310,7 +341,7 @@ def stream_kyoto_dst(url: str):
 
                 l_df.append(pd.DataFrame({'DateTime':tr,'DST':dst}))
 
-    return pd.concat(l_df, ignore_index=True)
+    return l_df
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +357,6 @@ _OMNI2_NWORDS = 55
 _OMNI2_COLS = {'Dst': (40, 99999.),   # word 41, nT
                'F107': (50, 999.9)}   # word 51, sfu (daily value repeated each hour)
 
-_TIMEOUT = 30  # seconds, connect and read timeouts for driver requests
 
 
 def _omni2_cols(cols):
@@ -433,7 +463,7 @@ def omni2_hourly(sdate, edate, cols=('Dst', 'F107'),
 
         url = urljoin(http_path, fn)
         try:
-            r = requests.get(url, timeout=_TIMEOUT)
+            r = _SESSION.get(url, timeout=_TIMEOUT)
         except (requests.exceptions.Timeout,
                 requests.exceptions.ConnectionError) as err:
             raise RuntimeError(
@@ -461,11 +491,19 @@ def kyoto_dst_rt(sdate, edate, base_url: str=None):
     Builds the monthly URLs {base_url}/YYYYMM/dstYYMM.for.request and reads
     them with :func:`stream_kyoto_dst`. The real-time server only keeps the
     current and the previous month; other months (403/404) are skipped with
-    a message. The same layout serves provisional Dst, so
+    a message. A month that fails otherwise (after retries), or whose file
+    holds no data, is also skipped with a message; only if no month could be
+    read and at least one failed is the error raised. The same layout serves
+    provisional Dst, so
     base_url='https://wdc.kugi.kyoto-u.ac.jp/dst_provisional/' also works.
 
     Kyoto's 24 values per day are the hours 00-01, ..., 23-24 UT; they are
     labelled by the start of the hour (00..23), as in OMNI2.
+
+    The real-time file also holds the hour in progress: a preliminary value
+    for the current, incomplete hour is returned like the others. Callers that
+    need completed hours only must drop it (den_apx's apx_feat keeps only
+    completed hours).
 
     Parameters
     ----------
@@ -490,25 +528,36 @@ def kyoto_dst_rt(sdate, edate, base_url: str=None):
     edate = pd.to_datetime(edate)
     months = pd.period_range(sdate, edate, freq='M')
 
-    l_df = []
+    l_df, failed = [], []
     for p in tqdm(months, total=len(months)):
         url = urljoin(base_url, f'{p.strftime("%Y%m")}/dst{p.strftime("%y%m")}.for.request')
         try:
-            df = stream_kyoto_dst(url)
+            frames = _kyoto_frames(url, session=_SESSION)
         except requests.exceptions.HTTPError as err:
             code = err.response.status_code if err.response is not None else None
             if code in (403, 404):
                 print(f'{url} not available ({code}), skipping {p}')
                 continue
-            raise
+            print(f'{url} failed ({err}), skipping {p}')
+            failed.append(err)
+            continue
         except (requests.exceptions.Timeout,
                 requests.exceptions.ConnectionError) as err:
-            raise RuntimeError(f'Could not reach {url} ({type(err).__name__})') from err
+            print(f'Could not reach {url} ({type(err).__name__}), skipping {p}')
+            failed.append(RuntimeError(f'Could not reach {url} ({type(err).__name__})'))
+            failed[-1].__cause__ = err
+            continue
+        if not frames:
+            print(f'{url} holds no data, skipping {p}')
+            continue
+        df = pd.concat(frames, ignore_index=True)
         dst = pd.to_numeric(df['DST'].str.strip(), errors='coerce').astype('float64')
         l_df.append(pd.DataFrame({'DateTime': df['DateTime'].astype('datetime64[ns]'),
                                   'Dst': dst.where(dst.abs() < 9999)}))
 
     if not l_df:
+        if failed:
+            raise failed[0]
         return pd.DataFrame({'DateTime': pd.Series(dtype='datetime64[ns]'),
                              'Dst': pd.Series(dtype='float64')})
     out = pd.concat(l_df, ignore_index=True)
@@ -568,7 +617,7 @@ def f107_recent(sdate, edate, url: str=None, col: str='F10.7_ADJ'):
 
     print(f'Loading F10.7 from {url}')
     try:
-        with requests.get(url, stream=True, timeout=_TIMEOUT) as r:
+        with _SESSION.get(url, stream=True, timeout=_TIMEOUT) as r:
             r.raise_for_status()
             # Content-Length is the compressed size if the server compresses
             size = None if r.headers.get('Content-Encoding') else (

@@ -192,3 +192,89 @@ def test_plot_runs_helper():
     from mltdm.den_apx import _plot
     assert _plot.runs([0, 1, 1, 0, 1]) == [(1, 2), (4, 4)]
     assert _plot.runs([0, 0]) == []
+
+
+# ── review batch C: labels, colourbars, grid checks, prelim spans ────────────────
+def test_plot_dgeo_right_labels_off_and_colorbar_kwarg(m, coast):
+    g = m.pred_den_geo(T, alt=400)
+    fig = plt.figure()
+    im = m.plot_dgeo(g)
+    gax = im.axes
+    from cartopy.mpl.gridliner import Gridliner
+    gls = [a for a in gax.artists if isinstance(a, Gridliner)] or getattr(gax, "_gridliners", [])
+    assert len(gls) == 1 and gls[0].right_labels is False and gls[0].left_labels
+    n_axes = len(fig.axes)
+    assert n_axes == 2                                  # map + colourbar
+    m.plot_dgeo(g, ax=gax, colorbar=False)              # redraw on the same axes
+    assert len(fig.axes) == n_axes
+    _draw(fig)
+
+
+def test_plot_colorbar_false_polar_altlat(m):
+    p = m.pred_den_lt(T, alt=400)
+    fig = plt.figure()
+    im = m.plot_dpolar(p, colorbar=False)
+    assert len(fig.axes) == 1 and im.axes in fig.axes
+    m.plot_dpolar(p, ax=im.axes)                        # default: adds one
+    assert len(fig.axes) == 2
+    fig2 = plt.figure()
+    im2 = m.plot_altlat(m.pred_den_altlat(T, lt=12.0), colorbar=False)
+    assert fig2.axes == [im2.axes]
+
+
+def test_plot_grid_mismatch_same_row_count_raises(m):
+    pytest.importorskip("cartopy")
+    other = ad.apx_den(n_lat=6, n_lon=4, n_lt=4, alts=m.alts, device="cpu", update=False)
+    g = m.pred_den_geo(T, alt=400)
+    assert other.geoLat_msh.size == len(g)              # 12 x 4 == 8 x 6
+    with pytest.raises(ValueError, match="latitudes.*do not match"):
+        other.plot_dgeo(g)
+    p = m.pred_den_lt(T, alt=400)
+    assert other.satLT.size == len(p)                   # 6 x 4 == 4 x 6
+    with pytest.raises(ValueError, match="do not match"):
+        other.plot_dpolar(p)
+    # sorted / reordered frames of the right grid
+    with pytest.raises(ValueError, match="do not match"):
+        m.plot_dgeo(g.sort_values("den"))
+    with pytest.raises(ValueError, match="do not match"):
+        m.plot_dpolar(p.sort_values("den"))
+    sl = m.pred_den_altlat(T, lt=14.0)
+    with pytest.raises(ValueError, match="pred_den_altlat"):
+        m.plot_altlat(sl.sort_values("den"))
+
+
+def test_plot_altlat_repeated_latitudes(m):
+    sl = m.pred_den_altlat(T, lt=14.0, lats=[0.0, 0.0, 30.0])
+    plt.figure()
+    im = m.plot_altlat(sl, contours=False)
+    na = len(m.alts)
+    np.testing.assert_allclose(im.get_array().reshape(na, 3),
+                               np.log10(sl["den"].to_numpy()).reshape(3, na).T)
+
+
+def _span_x(patch):
+    import matplotlib.dates as mdates
+    if hasattr(patch, "get_width"):
+        x0, x1 = patch.get_x(), patch.get_x() + patch.get_width()
+    else:
+        xs = patch.get_xy()[:, 0]
+        x0, x1 = xs.min(), xs.max()
+    return mdates.num2date(x0).replace(tzinfo=None), mdates.num2date(x1).replace(tzinfo=None)
+
+
+def test_plot_dorbit_single_prelim_sample_has_width(m):
+    t = pd.date_range(T - pd.Timedelta(hours=1), T, freq="10min")
+    spos = pd.DataFrame({"DateTime": t, "lat": 10.0, "lon": 20.0, "alt": 400.0})
+    orb = m.pred_den_orb(spos)
+    fig, ax = plt.subplots()
+    m.plot_dorbit(orb.assign(prelim=np.arange(len(orb)) == 3), ax=ax)
+    assert len(ax.patches) == 1
+    x0, x1 = _span_x(ax.patches[0])
+    assert abs(pd.Timestamp(x0) - (t[3] - pd.Timedelta("5min"))) < pd.Timedelta("1s")
+    assert abs(pd.Timestamp(x1) - (t[3] + pd.Timedelta("5min"))) < pd.Timedelta("1s")
+    # a run at the end extends half a spacing past the last sample
+    fig2, ax2 = plt.subplots()
+    m.plot_dorbit(orb.assign(prelim=np.arange(len(orb)) >= len(orb) - 2), ax=ax2)
+    x0, x1 = _span_x(ax2.patches[0])
+    assert abs(pd.Timestamp(x1) - (t[-1] + pd.Timedelta("5min"))) < pd.Timedelta("1s")
+    assert abs(pd.Timestamp(x0) - (t[-2] - pd.Timedelta("5min"))) < pd.Timedelta("1s")

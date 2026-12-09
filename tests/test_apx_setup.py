@@ -1,12 +1,18 @@
 """den_apx.setup() and the package's setup hint (offline, synthetic archives)."""
 import hashlib
 import importlib
+import io as _io
 import json
+import os
+import shutil
 import tarfile
+import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
+import requests
 
 import mltdm
 import mltdm.den_apx as den_apx
@@ -284,3 +290,269 @@ def test_import_prints_hint_when_files_missing(tmp_path, monkeypatch, capsys):
     assert "den_apx.setup()" in capsys.readouterr().out
     monkeypatch.undo()
     importlib.reload(den_apx)                     # restore the package as imported normally
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# robustness (review batch B)
+# ─────────────────────────────────────────────────────────────────────────────
+def _retar(stage, out, dot=False, extra=()):
+    """Re-pack a make_archive stage folder; ``dot``: members as './...' plus a '.' entry;
+    ``extra``: (member name, bytes) added as regular files."""
+    with tarfile.open(out, "w:gz") as tar:
+        if dot:
+            tar.add(stage, arcname=".", filter=lambda ti: None if ti.name.startswith("./stage") else ti)
+        else:
+            for top in ["apx_model", "apx_feat.hdf", "SHA256SUMS"]:
+                if (stage / top).exists():
+                    tar.add(stage / top, arcname=top)
+        for name, data in extra:
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            tar.addfile(ti, _io.BytesIO(data))
+    return out
+
+
+@pytest.fixture
+def zen(env, monkeypatch):
+    """Zenodo download path with a fake dl_file serving ``zen.src``; md5 from the 'API'."""
+    monkeypatch.setitem(mltdm.c_dat, "zenodo", "https://zenodo.org/records/123/")
+    z = type("Z", (), {})()
+    z.src = make_archive(env.arch_dir, horizons=(0, 48), name="src.tar.gz")
+    z.dl = []
+    z.md5 = lambda: hashlib.md5(z.src.read_bytes()).hexdigest()
+
+    def fake_dl(url, filename):
+        z.dl.append(url)
+        shutil.copy(z.src, filename)
+    monkeypatch.setattr(su, "dl_file", fake_dl)
+    monkeypatch.setattr(su, "_zenodo_md5", lambda r, n: z.md5())
+    return z
+
+
+def test_numpy_and_string_horizons(env):
+    arch = make_archive(env.arch_dir, horizons=(0, 6, 48))
+    den_apx.setup(horizons=np.int64(48), archive=arch)
+    den_apx.setup(horizons=np.array([0, 48]), archive=arch)
+    den_apx.setup(horizons=np.array(6), archive=arch)
+    den_apx.setup(horizons="6", archive=arch)               # same set as load_horizon('6')
+    assert sorted(p.name for p in env.mdir.iterdir()) == ["VERSION.json", "h00", "h06", "h48"]
+    assert su._check_horizons({48, np.int32(0)}) == [0, 48]
+    assert am._check_horizon("6") == su._check_horizons("6")[0]
+    for bad in (np.array([[6]]), "6.0", 6.5):
+        with pytest.raises(ValueError):
+            su._check_horizons(bad)
+
+
+def test_dot_members_extract(env):
+    make_archive(env.arch_dir, horizons=(0,), name="d.tar.gz")
+    arch = _retar(env.arch_dir / "stage_d.tar.gz", env.arch_dir / "dot.tar.gz", dot=True)
+    with tarfile.open(arch) as t:
+        assert "." in t.getnames() and "./apx_model/h00/manifest.json" in t.getnames()
+    den_apx.setup(horizons=[0], archive=arch)
+    assert (env.mdir / "h00" / "manifest.json").is_file()
+
+
+@pytest.mark.parametrize("member", ["apx_model\\h00\\evil.txt", "C:/evil.txt", "C:evil.txt",
+                                    "apx_model/h00/a:b"])
+def test_unsafe_member_names_rejected(env, member):
+    make_archive(env.arch_dir, horizons=(0,), name="u.tar.gz")
+    arch = _retar(env.arch_dir / "stage_u.tar.gz", env.arch_dir / "unsafe.tar.gz", extra=[(member, b"x")])
+    with pytest.raises(RuntimeError, match="unsafe"):
+        den_apx.setup(horizons=[0], archive=arch)
+    assert not env.mdir.exists() and _leftovers(env.data) == []
+
+
+def test_malformed_sums_line(env):
+    make_archive(env.arch_dir, horizons=(0,), name="m.tar.gz")
+    stage = env.arch_dir / "stage_m.tar.gz"
+    with open(stage / "SHA256SUMS", "a") as f:
+        f.write("justonetoken\n")
+    with pytest.raises(RuntimeError, match="malformed SHA256SUMS"):
+        den_apx.setup(horizons=[0], archive=_retar(stage, env.arch_dir / "mal.tar.gz"))
+
+
+def test_disk_space_check(env, monkeypatch):
+    arch = make_archive(env.arch_dir, horizons=(0,))
+    real = shutil.disk_usage
+    monkeypatch.setattr(su.shutil, "disk_usage",
+                        lambda p: real(p)._replace(free=su._DISK_MARGIN + 100))
+    with pytest.raises(OSError, match="not enough free disk space"):
+        den_apx.setup(horizons=[0], archive=arch)
+    assert not env.mdir.exists() and _leftovers(env.data) == []
+    assert arch.is_file()
+
+
+def test_stale_temp_cleanup(env):
+    env.data.mkdir(parents=True)
+    stale, fresh = env.data / ".apx_setup_stale", env.data / ".apx_setup_fresh"
+    for p in (stale, fresh):
+        (p / "apx_model").mkdir(parents=True)
+    old = time.time() - 2 * 3600
+    os.utime(stale, (old, old))
+    den_apx.setup(horizons=[0], archive=make_archive(env.arch_dir, horizons=(0,)))
+    assert not stale.exists() and fresh.exists()
+
+
+def test_temp_dir_next_to_model_dir(env, monkeypatch, tmp_path):
+    other = tmp_path / "elsewhere"
+    monkeypatch.setitem(mltdm.c_dat, "apx_model_dir", str(other / "apx_model"))
+    seen = []
+    real = su.tempfile.mkdtemp
+
+    def spy(*a, **k):
+        seen.append(Path(k["dir"]))
+        return real(*a, **k)
+    monkeypatch.setattr(su.tempfile, "mkdtemp", spy)
+    den_apx.setup(horizons=[0], archive=make_archive(env.arch_dir, horizons=(0,)))
+    assert seen == [other] and (other / "apx_model" / "h00" / "manifest.json").is_file()
+    assert env.feat.is_file()                             # the store still goes to data_dir
+
+
+def _flaky_replace(monkeypatch, fails, when):
+    """os.replace in setup raises PermissionError ``fails`` times for calls where when(src, dst)."""
+    real = os.replace
+    n = {"fail": 0, "calls": 0}
+
+    def rep(src, dst):
+        if when(Path(src), Path(dst)):
+            n["calls"] += 1
+            if n["fail"] < fails:
+                n["fail"] += 1
+                raise PermissionError(13, "in use", str(src))
+        return real(src, dst)
+    monkeypatch.setattr(su.os, "replace", rep)
+    monkeypatch.setattr(su, "_REPLACE_WAIT_S", 0)
+    return n
+
+
+def test_swap_permission_error_retried(env, monkeypatch):
+    arch = make_archive(env.arch_dir, horizons=(0, 48))
+    den_apx.setup(horizons=[48], archive=arch)
+    n = _flaky_replace(monkeypatch, 2, lambda s, d: d == env.mdir and s.name == "apx_model")
+    den_apx.setup(horizons=[0], archive=arch)
+    assert n["fail"] == 2
+    assert sorted(p.name for p in env.mdir.iterdir()) == ["VERSION.json", "h00", "h48"]
+    assert _leftovers(env.data) == []
+
+
+def test_swap_permission_error_rolls_back(env, monkeypatch):
+    arch = make_archive(env.arch_dir, horizons=(0, 6, 48))
+    den_apx.setup(horizons=[0, 48], archive=arch)
+    before = _tree(env.data)
+    _flaky_replace(monkeypatch, 99, lambda s, d: d == env.mdir and s.parent.name.startswith(".apx_setup_"))
+    with pytest.raises(PermissionError, match="Close programs using"):
+        den_apx.setup(horizons=[6], archive=arch)
+    assert _tree(env.data) == before                       # h00, h48 back in place, nothing lost
+    assert _leftovers(env.data) == []
+
+
+def test_old_dir_recovered(env, capsys):
+    arch = make_archive(env.arch_dir, horizons=(0,))
+    den_apx.setup(horizons=[0], archive=arch)
+    before = _tree(env.mdir)
+    os.replace(env.mdir, env.mdir.with_name("apx_model.old"))   # as left by a failed swap
+    den_apx.setup(horizons=[0])                                  # no archive needed: recovered
+    out = capsys.readouterr().out
+    assert "Restoring" in out and "already installed" in out
+    assert _tree(env.mdir) == before and _leftovers(env.data) == []
+
+
+def test_download_kept_after_other_failure_and_reused(env, zen, monkeypatch, capsys):
+    def broken_swap(*a):
+        raise OSError("disk went away")
+    real_swap = su._swap_in
+    monkeypatch.setattr(su, "_swap_in", broken_swap)
+    with pytest.raises(OSError, match="disk went away"):
+        den_apx.setup(horizons=[0])
+    kept = env.data / "apx_model.tar.gz"
+    assert kept.is_file() and "kept as" in capsys.readouterr().out
+    assert not list(env.data.glob("*.part")) and len(zen.dl) == 1
+
+    monkeypatch.setattr(su, "_swap_in", real_swap)
+    den_apx.setup(horizons=[0])                           # reuses it: md5 matches, no download
+    assert len(zen.dl) == 1 and "Reusing the existing" in capsys.readouterr().out
+    assert (env.mdir / "h00" / "manifest.json").is_file() and not kept.exists()
+
+
+def test_reuse_without_zenodo_api_and_corrupt_reuse(env, zen, monkeypatch, capsys):
+    kept = env.data / "apx_model.tar.gz"
+    env.data.mkdir(parents=True)
+    shutil.copy(zen.src, kept)
+    monkeypatch.setattr(su, "_zenodo_md5", lambda r, n: None)   # API unreachable
+    den_apx.setup(horizons=[0], keep_archive=True)
+    assert zen.dl == [] and "checked against its SHA256SUMS" in capsys.readouterr().out
+    # a stale copy that fails verification is deleted, the install is untouched
+    before = _tree(env.mdir)
+    bad = make_archive(env.arch_dir, horizons=(0,), corrupt="apx_model/h00/full_pca.npz", seed=5,
+                       name="bad.tar.gz")
+    shutil.copy(bad, kept)
+    with pytest.raises(RuntimeError, match="verification FAILED"):
+        den_apx.setup(horizons=[0], force=True)
+    assert not kept.exists() and _tree(env.mdir) == before and zen.dl == []
+
+
+def test_reuse_md5_mismatch_redownloads(env, zen, capsys):
+    env.data.mkdir(parents=True)
+    (env.data / "apx_model.tar.gz").write_bytes(b"truncated")
+    den_apx.setup(horizons=[0])
+    assert len(zen.dl) == 1 and "downloading again" in capsys.readouterr().out
+
+
+def test_missing_on_zenodo_404(env, zen, monkeypatch):
+    def dl_404(url, filename):
+        Path(filename).write_bytes(b"partial")
+        r = requests.Response()
+        r.status_code = 404
+        raise requests.exceptions.HTTPError("404 Client Error", response=r)
+    monkeypatch.setattr(su, "dl_file", dl_404)
+    with pytest.raises(FileNotFoundError,
+                       match=r"apx_model.tar.gz is not in Zenodo record https://zenodo.org/records/123/; "
+                             r"use setup\(archive=\.\.\.\)"):
+        den_apx.setup(horizons=[0])
+    assert not list(env.data.glob("*.part")) and not (env.data / "apx_model.tar.gz").exists()
+
+
+def test_unresolved_doi_is_resolved(env, zen, monkeypatch):
+    monkeypatch.setitem(mltdm.c_dat, "zenodo", "https://doi.org/10.5281/zenodo.15091330/")
+
+    class R:
+        def __init__(self, status, url):
+            self.status_code, self.url = status, url
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+    seen = []
+    monkeypatch.setattr(su.requests, "get", lambda url, **k: seen.append(url) or R(200, "https://zenodo.org/records/999"))
+    den_apx.setup(horizons=[0])
+    assert zen.dl == ["https://zenodo.org/records/999/files/apx_model.tar.gz"]
+    assert seen == ["https://doi.org/10.5281/zenodo.15091330/"]
+    assert mltdm.c_dat["zenodo"] == "https://zenodo.org/records/999/"
+
+    monkeypatch.setitem(mltdm.c_dat, "zenodo", "https://doi.org/10.5281/zenodo.1")
+    monkeypatch.setattr(su.requests, "get", lambda url, **k: R(404, url))
+    with pytest.raises(RuntimeError, match=r"HTTP 404.*setup\(archive=\.\.\.\)"):
+        den_apx.setup(horizons=[0], force=True)
+
+    def offline(url, **k):
+        raise requests.exceptions.ConnectionError("offline")
+    monkeypatch.setattr(su.requests, "get", offline)
+    with pytest.raises(RuntimeError, match="Could not resolve the Zenodo record"):
+        den_apx.setup(horizons=[0], force=True)
+
+
+def test_store_only_missing_no_download(env, monkeypatch, capsys):
+    den_apx.setup(horizons=[0], archive=make_archive(env.arch_dir, horizons=(0,), feat=False))
+    capsys.readouterr()
+
+    def boom(*a, **k):
+        raise AssertionError("must not download/extract")
+    monkeypatch.setattr(su, "dl_file", boom)
+    monkeypatch.setattr(su, "_extract", boom)
+    before = _tree(env.data)
+    den_apx.setup(horizons=[0])
+    out = capsys.readouterr().out
+    assert "nothing to download" in out and "build_feat()" in out and "Setup Complete" in out
+    assert _tree(env.data) == before and env.calls == []

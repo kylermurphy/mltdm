@@ -27,12 +27,20 @@ t - tau <= I; the code checks that every driver row used has T <= I.
 
 ``prelim``: near-real-time driver rows (Kyoto real-time Dst, CelesTrak F10.7)
 are refused unless ``prelim=True``; the output ``prelim`` column flags them.
+``prelim=False`` does not mean final: the most recent OMNI2 Dst is quick-look
+data and can be revised (updates of the driver store pick revisions up).
+
+Driver store: requests beyond its coverage update it (``update=True``; a
+failed update warns and the existing store is used); updates are throttled
+per source (see :func:`apx_feat.update_feat`, ``force=True``). Driver rows are
+cached per object (see :class:`apx_den`).
 
 Plotting methods (``plot_*``) import matplotlib when called; cartopy is
 imported only by :meth:`apx_den.plot_dgeo`.
 """
 from __future__ import annotations
 
+import re
 import warnings
 
 import numpy as np
@@ -47,6 +55,9 @@ HORIZONS = am.HORIZONS
 ALT_MIN, ALT_MAX = 100.0, 700.0
 MAX_LEAD_H = max(HORIZONS)
 _NS_PER_H = 3_600_000_000_000
+#: driver cache: a new request is loaded together with the cached one
+#: (union) if the union spans at most this; otherwise it replaces the cache
+CACHE_JOIN = pd.Timedelta(days=30)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -57,6 +68,9 @@ def _to_naive_utc(time, name="time") -> pd.DatetimeIndex:
 
     tz-aware values are converted to UTC with a warning; a mix of zones (or of
     naive and aware values) is converted with a warning, naive values being UTC.
+    The strings "now" and "today" (case-insensitive) are UTC (pandas would
+    read them as local time). Lists of strings in different formats are
+    parsed as ISO 8601, else element by element (``format="mixed"``).
     """
     if isinstance(time, (pd.Series, pd.Index)):
         vals = time
@@ -64,18 +78,30 @@ def _to_naive_utc(time, name="time") -> pd.DatetimeIndex:
         vals = [time]
     else:
         vals = time if isinstance(time, np.ndarray) else list(time)
-    try:
-        t = pd.DatetimeIndex(pd.to_datetime(vals))
-    except (ValueError, TypeError) as err:
+    vals = af._sub_special(vals)
+    t = None
+    err0 = None
+    for kw in ({}, {"format": "ISO8601"}, {"format": "mixed"}):
+        try:
+            t = pd.DatetimeIndex(pd.to_datetime(vals, **kw))
+            break
+        except (ValueError, TypeError) as err:
+            if err0 is None:
+                err0 = err
+    mixed_tz = t is None
+    if mixed_tz:
         try:
             t = pd.DatetimeIndex(pd.to_datetime(vals, utc=True))
         except (ValueError, TypeError):
-            raise ValueError(f"{name}: could not convert to datetimes ({err})") from None
+            try:
+                t = pd.DatetimeIndex(pd.to_datetime(vals, utc=True, format="mixed"))
+            except (ValueError, TypeError):
+                raise ValueError(f"{name}: could not convert to datetimes ({err0})") from None
         warnings.warn(f"{name}: mixed time zones (or naive and tz-aware values); converted "
                       "to naive UTC, naive values taken as UTC", stacklevel=3)
-        return t.tz_convert("UTC").tz_localize(None).astype("datetime64[ns]")
     if t.tz is not None:
-        warnings.warn(f"{name}: tz-aware times converted to naive UTC", stacklevel=3)
+        if not mixed_tz:
+            warnings.warn(f"{name}: tz-aware times converted to naive UTC", stacklevel=3)
         t = t.tz_convert("UTC").tz_localize(None)
     if t.hasnans:
         raise ValueError(f"{name}: missing (NaT) times")
@@ -119,6 +145,31 @@ def _check_alts(alts) -> np.ndarray:
         if not (np.all(d > 0) or np.all(d < 0)):
             raise ValueError("alts must be strictly monotonic")
     return a
+
+
+def _scalar_alt(alt) -> float:
+    """Map altitude: a single number (km, 100..700); a one-element list/array is accepted."""
+    if np.ndim(alt) != 0 and np.size(alt) == 1:
+        alt = np.asarray(alt).reshape(()).item()
+    if np.ndim(alt) != 0:
+        raise ValueError(f"alt must be a single altitude (km), got {alt!r}; for several "
+                         f"altitudes call once per altitude or use pred_den_profile")
+    return float(_check_alt(alt))
+
+
+_FREQ_UNITS = {"H": "h", "T": "min", "S": "s"}
+
+
+def _norm_freq(freq):
+    """den_fx-era upper-case frequency units ("1H", "15T", "30S") -> "1h", "15min", "30s".
+
+    pandas >= 3 rejects them (2.x warns); other frequencies pass unchanged.
+    """
+    if isinstance(freq, str):
+        m = re.fullmatch(r"\s*([+-]?\d*\.?\d*)\s*(H|T|S)\s*", freq)
+        if m:
+            return f"{m.group(1)}{_FREQ_UNITS[m.group(2)]}"
+    return freq
 
 
 def _ut_hours(t: pd.DatetimeIndex) -> np.ndarray:
@@ -195,9 +246,25 @@ class apx_den:
         Driver store (default ``data_dir/apx_feat.hdf``), passed to :func:`apx_feat.load_feat`.
     update : bool
         Let :func:`apx_feat.load_feat` update the store when a request goes
-        beyond its coverage (network). False: use the store as it is.
+        beyond its coverage (network; failed updates warn and the existing
+        store is used). False: use the store as it is -- but a *missing*
+        store is still built (a network download, as ``load_feat``).
 
     Models are loaded lazily, once per horizon.
+
+    Driver cache: the driver rows read for a request are kept on
+    ``self.feat`` and reused while they cover later requests; rows that hold
+    prelim (near-real-time) drivers are re-read after
+    :data:`apx_feat.UPDATE_MIN_INTERVAL` (the store may have been updated).
+    To force a reload (e.g. after ``update_feat(force=True)`` in the same
+    session) set ``self.feat = None`` or make a new object. The store
+    itself is updated at most as often as the per-source throttles of
+    :func:`apx_feat.update_feat` allow.
+
+    Missing drivers: the XGBoost engine (:mod:`apx_model`) would predict
+    silently from NaN features (XGBoost missing-value handling); this class
+    refuses such rows via :func:`apx_feat.check_coverage` (``strict=True``)
+    or returns NaN for them (``strict=False``).
     """
 
     HORIZONS = HORIZONS
@@ -214,7 +281,9 @@ class apx_den:
         self.update = update
         self.models = {}
         self.feat = None            # cached driver table
-        self._feat_span = None      # (lo, hi) of the load_feat request it answers
+        self._feat_span = None      # (lo, hi) T span the cached table covers (loaded span)
+        self._feat_req = None       # (lo, hi) of the load_feat request it answers
+        self._feat_time = None      # when it was loaded (naive UTC)
         self.feat_report = None
         self.north = True
         self.setup_grid()
@@ -252,17 +321,36 @@ class apx_den:
     def _drivers(self, lo: pd.Timestamp, hi: pd.Timestamp) -> pd.DataFrame:
         """Driver rows with availability T in [lo, hi] (at least), cached on ``self.feat``.
 
-        The cached table is reused while it covers the requested T span;
-        otherwise the union of both spans is loaded with :func:`apx_feat.load_feat`,
-        which reads T in [lo - 50 h, hi] (the extra 50 h are kept for reuse).
+        :func:`apx_feat.load_feat` (lo, hi) reads T in [lo - 50 h, hi]. The
+        cached table is reused while its *loaded* span covers [lo, hi]: from
+        lo - 50 h of the request it answered to min(hi, store coverage end)
+        (a store that ends earlier, e.g. a failed update, is re-read next
+        time), unless it holds prelim rows and was loaded more than
+        :data:`apx_feat.UPDATE_MIN_INTERVAL` ago (the store may have been
+        updated). On a reload the union with the previous *requested* span
+        is loaded if it spans at most :data:`CACHE_JOIN` (alternating
+        requests don't reload; the cache stays bounded); otherwise just
+        [lo, hi].
         """
-        if self.feat is not None and self._feat_span[0] <= lo and self._feat_span[1] >= hi:
-            return self.feat
-        if self.feat is not None:          # widen to the union, so alternating requests don't reload
-            lo, hi = min(lo, self._feat_span[0]), max(hi, self._feat_span[1])
+        now = af._utcnow()
+        if self.feat is not None and self._feat_span is not None:
+            a, b = self._feat_span
+            fresh = (not bool(self.feat["prelim"].any())
+                     or now - self._feat_time <= af.UPDATE_MIN_INTERVAL)
+            if a <= lo and b >= hi and fresh:
+                return self.feat
+        if self.feat is not None and self._feat_req is not None:
+            ulo, uhi = min(lo, self._feat_req[0]), max(hi, self._feat_req[1])
+            if uhi - ulo <= CACHE_JOIN:
+                lo, hi = ulo, uhi
         back = pd.Timedelta(hours=MAX_LEAD_H) + pd.Timedelta(af.SETTINGS.max_staleness)
         tab, rep = af.load_feat(lo, hi, update=self.update, path=self.feat_path)
-        self.feat, self._feat_span, self.feat_report = tab, (lo - back, hi), rep
+        cov_end = rep.get("coverage_end")
+        span = None
+        if cov_end is not None:
+            span = (lo - back, min(hi, pd.Timestamp(cov_end)))
+        self.feat, self.feat_report = tab, rep
+        self._feat_req, self._feat_span, self._feat_time = (lo, hi), span, now
         return tab
 
     def _features(self, t: pd.DatetimeIndex, lat, lon, horizon=0, issue_time=None,
@@ -392,11 +480,21 @@ class apx_den:
 
     @staticmethod
     def _times(sdate, edate, freq):
+        """``[sdate]`` (one or more times) or ``date_range(sdate, edate, freq)``.
+
+        With ``edate``, ``sdate`` and ``edate`` must be single times and
+        ``edate >= sdate``; den_fx-style upper-case units ("1H") are accepted.
+        """
         s = _to_naive_utc(sdate, "sdate")
         if edate is None:
             return s
         e = _to_naive_utc(edate, "edate")
-        return pd.date_range(s[0], e[0], freq=freq).astype("datetime64[ns]")
+        if len(s) != 1 or len(e) != 1:
+            raise ValueError("with edate, sdate and edate must be single times (for a list of "
+                             "times pass them as sdate with edate=None)")
+        if e[0] < s[0]:
+            raise ValueError(f"edate {e[0]} is before sdate {s[0]}")
+        return pd.date_range(s[0], e[0], freq=_norm_freq(freq)).astype("datetime64[ns]")
 
     # ── points ──────────────────────────────────────────────────────────────
     def pred_den(self, time, lat, lon, alt, horizon=0, issue_time=None, prelim: bool = False,
@@ -454,7 +552,9 @@ class apx_den:
                      prelim: bool = False, strict: bool = True) -> pd.DataFrame:
         """Geographic maps at one altitude.
 
-        Times: ``[sdate]`` or ``date_range(sdate, edate, freq)``. Per time the
+        Times: ``[sdate]`` (one or more times) or ``date_range(sdate, edate,
+        freq)`` (single ``sdate`` <= ``edate``; den_fx-style "1H" is read as
+        "1h"). ``alt`` is a single altitude (km). Per time the
         rows follow the (2*n_lat, n_lon) lat x lon mesh (``indexing="ij"``,
         latitude-major), so ``den.reshape(2*n_lat, n_lon)`` gives one map.
 
@@ -462,7 +562,7 @@ class apx_den:
         (subsolar longitude), horizon_h, prelim and the den_fx-style alias
         column ``f"{alt:g} km den"`` (= den).
         """
-        alt = self.alt if alt is None else float(_check_alt(alt))
+        alt = self.alt if alt is None else _scalar_alt(alt)
         times = self._times(sdate, edate, freq)
         ng = self.geoLat_msh.size
         t = pd.DatetimeIndex(np.repeat(times.to_numpy(), ng))
@@ -480,6 +580,7 @@ class apx_den:
                     issue_time=None, prelim: bool = False, strict: bool = True) -> pd.DataFrame:
         """Polar maps in solar local time at one altitude.
 
+        Times and ``alt`` as :meth:`pred_den_geo`.
         Grid: ``n_lat`` rings x ``n_lt`` solar-local-time sectors (``self.lt``),
         northern or southern hemisphere (stored as ``self.north``). Per time
         the longitude of each sector is 15*(lt - UT_hours), normalised to
@@ -494,7 +595,7 @@ class apx_den:
             raise ValueError("hemisphere must be 'North' or 'South'")
         north = h.startswith("N")
         self.north = north
-        alt = self.alt if alt is None else float(_check_alt(alt))
+        alt = self.alt if alt is None else _scalar_alt(alt)
         times = self._times(sdate, edate, freq)
         ng = self.satLT.size
         t = pd.DatetimeIndex(np.repeat(times.to_numpy(), ng))
@@ -518,23 +619,30 @@ class apx_den:
 
         ``H_eff`` (km) is the effective density scale height -1 / (d ln rho / dh),
         computed with ``np.gradient`` along the requested altitude grid
-        (second-order differences; one-sided at the ends), so its accuracy
-        follows the grid spacing (10 km default). NaN if ``alts`` has one value.
+        (central differences inside, first-order one-sided differences at the
+        two end altitudes), so its accuracy follows the grid spacing (10 km
+        default) and is lowest at the ends. NaN if ``alts`` has one value.
 
         Returns
         -------
         DataFrame: DateTime, lat, lon, alt, den, ln_den, H_eff, horizon_h, prelim;
         with ``parts=True`` also surrogate, f_O, delta_O, delta_H, g
-        (ln_den = surrogate + delta_O*f_O + delta_H*g).
+        (ln_den = surrogate + delta_O*f_O + delta_H*g; with ``parts=True``
+        ln_den is computed from the parts, which runs the regressors once).
         """
         alts = self.alts if alts is None else _check_alts(alts)
         t = _to_naive_utc(time)
         t, lat, lon = self._broadcast(t, lat, lon)
         lat, lon = _check_lat(lat), _norm_lon(lon)
         X, taus, pr, miss = self._features(t, lat, lon, horizon, issue_time, prelim, strict)
-        ln = self._predict(X, taus, miss, alts=alts)
-        return self._long_profile(t, lat, lon, alts, ln, taus, pr,
-                                  self._parts(X, taus, miss, alts) if parts else None)
+        if parts:
+            p = self._parts(X, taus, miss, alts)
+            # same operation order as ApxHorizon.predict_profile
+            ln = p["surrogate"] + (p["delta_O"][:, None] * p["f_O"] + p["delta_H"][:, None] * p["g"])
+        else:
+            p = None
+            ln = self._predict(X, taus, miss, alts=alts)
+        return self._long_profile(t, lat, lon, alts, ln, taus, pr, p)
 
     def _long_profile(self, t, lat, lon, alts, ln, taus, pr, parts=None, extra=None):
         n, m = ln.shape
@@ -573,6 +681,8 @@ class apx_den:
         if (lon is None) == (lt is None):
             raise ValueError("give exactly one of lon or lt")
         lats = self.geoLat if lats is None else _check_lat(np.atleast_1d(lats))
+        if lats.ndim != 1:
+            raise ValueError("lats must be one-dimensional")
         alts = self.alts if alts is None else _check_alts(alts)
         times = _to_naive_utc(time)
         t = pd.DatetimeIndex(np.repeat(times.to_numpy(), len(lats)))
@@ -585,6 +695,8 @@ class apx_den:
         else:
             if np.ndim(lt) != 0:
                 raise ValueError("lt must be a scalar")
+            if not np.isfinite(float(lt)):
+                raise ValueError("lt must be finite")
             lt_ = np.full(len(t), float(lt) % 24.0)
             lon_ = _lon_from_lt(t, lt_)
         X, taus, pr, miss = self._features(t, lat, lon_, horizon, issue_time, prelim, strict)
@@ -593,7 +705,8 @@ class apx_den:
         return out.drop(columns="H_eff")
 
     # ── plots (matplotlib; cartopy only in plot_dgeo) ───────────────────────
-    def plot_dgeo(self, den: pd.DataFrame, ax=None, fig=None, date=None, log: bool = True, **kw):
+    def plot_dgeo(self, den: pd.DataFrame, ax=None, fig=None, date=None, log: bool = True,
+                  colorbar: bool = True, **kw):
         """Geographic map of one time of :meth:`pred_den_geo` output (cartopy).
 
         Parameters
@@ -608,10 +721,16 @@ class apx_den:
             Time to plot (default: the first time in ``den``).
         log : bool
             Colour by log10(density) (default) or density.
+        colorbar : bool
+            Add a colourbar (default). False, e.g. when drawing again on the
+            same axes (each call would add another colourbar).
         **kw
             Passed to ``pcolormesh``.
 
-        Coastlines, labelled gridlines, the night side (``Nightshade``) and
+        ``den`` must be the unsorted output for this grid: its latitudes and
+        longitudes are checked (ValueError otherwise).
+
+        Coastlines, labelled gridlines (latitude labels on the left only), the night side (``Nightshade``) and
         the subsolar meridian (dashed, from ``sbslon``) are drawn; cartopy may
         download Natural Earth coastlines on first draw.
 
@@ -626,13 +745,16 @@ class apx_den:
         ax, fig = _pl.axes_fig(ax, fig)
         rows, d = _pl.select_time(den, date)
         z = _pl.grid_values(rows, self.geoLat_msh.shape, log, "plot_dgeo")
+        _pl.check_grid(rows, [("lat", self.geoLat_msh, "latitudes"),
+                              ("lon", self.geoLon_msh, "longitudes")], "plot_dgeo")
         if not isinstance(ax, GeoAxes):
             ax = _pl.replace_axes(ax, fig, projection=ccrs.PlateCarree())
         pc = ccrs.PlateCarree()
         im = ax.pcolormesh(self.geoLon_msh, self.geoLat_msh, z, transform=pc, **kw)
         ax.set_global()
         ax.coastlines()
-        ax.gridlines(draw_labels=True, linewidth=0.5, alpha=0.5)
+        gl = ax.gridlines(draw_labels=True, linewidth=0.5, alpha=0.5)
+        gl.right_labels = False                     # would sit under the colourbar
         ax.add_feature(Nightshade(d.to_pydatetime(), alpha=0.25))
         sbs = float(rows["sbslon"].iloc[0]) if "sbslon" in rows else float(subsol(d.to_datetime64())[1])
         ax.plot([sbs, sbs], [-90, 90], ls="--", lw=2.5, color="#3fd7f3", transform=pc,
@@ -640,11 +762,13 @@ class apx_den:
         alt = float(rows["alt"].iloc[0])
         ax.set_title(f"Density at {alt:g} km: {_pl.date_txt(d)} ({_pl.horizon_txt(rows)})"
                      f"{_pl.prelim_txt(rows)}")
-        fig.colorbar(im, ax=ax, label=_pl.cbar_label(log), shrink=0.8)
+        if colorbar:
+            fig.colorbar(im, ax=ax, label=_pl.cbar_label(log), shrink=0.8, pad=0.02)
         return im
 
     def plot_dpolar(self, den: pd.DataFrame, ax=None, fig=None, date=None,
-                    theta_offset: float = -0.5 * np.pi, log: bool = True, **kw):
+                    theta_offset: float = -0.5 * np.pi, log: bool = True, colorbar: bool = True,
+                    **kw):
         """Polar map in solar local time of one time of :meth:`pred_den_lt` output.
 
         As den_fx ``plot_dpolar``: theta = solar local time (``lt*2*pi/24``),
@@ -654,7 +778,9 @@ class apx_den:
         hemisphere is taken from the latitudes in ``den``. A non-polar ``ax``
         is replaced by a polar axes at the same position.
 
-        Parameters as :meth:`plot_dgeo`; ``**kw`` go to ``pcolormesh``.
+        Parameters as :meth:`plot_dgeo` (including ``colorbar``); ``**kw`` go
+        to ``pcolormesh``. Latitudes and local times of ``den`` are checked
+        against this grid (ValueError otherwise).
 
         Returns
         -------
@@ -665,6 +791,9 @@ class apx_den:
         shape = self.satlt_mesh_N.shape
         z = _pl.grid_values(rows, shape, log, "plot_dpolar")
         north = bool(np.nanmean(rows["lat"].to_numpy(float)) >= 0)
+        _pl.check_grid(rows, [("lat", self.satlt_mesh_N if north else self.satlt_mesh_S,
+                               "latitudes"),
+                              ("lt", self.LT_mesh, "local times")], "plot_dpolar")
         if ax.name != "polar":
             ax = _pl.replace_axes(ax, fig, projection="polar")
         r = self.satlt_mesh_N if north else self.satlt_mesh_S
@@ -684,7 +813,8 @@ class apx_den:
         hemi = "North" if north else "South"
         ax.set_title(f"{hemi}, {alt:g} km, solar LT: {_pl.date_txt(d)} ({_pl.horizon_txt(rows)})"
                      f"{_pl.prelim_txt(rows)}")
-        fig.colorbar(im, ax=ax, label=_pl.cbar_label(log), pad=0.1)
+        if colorbar:
+            fig.colorbar(im, ax=ax, label=_pl.cbar_label(log), pad=0.1)
         return im
 
     def plot_profile(self, prof: pd.DataFrame, ax=None, fig=None, show_heff: bool = True, **kw):
@@ -732,12 +862,14 @@ class apx_den:
         return ax, axh
 
     def plot_altlat(self, sl: pd.DataFrame, ax=None, fig=None, log: bool = True, date=None,
-                    contours: bool = True, **kw):
+                    contours: bool = True, colorbar: bool = True, **kw):
         """Altitude-latitude slice of one time of :meth:`pred_den_altlat` output.
 
         ``pcolormesh`` of latitude (x) by altitude (y); with ``contours`` and
         ``log``, labelled log10-density contours (integer and half levels) are
-        overlaid. ``**kw`` go to ``pcolormesh``.
+        overlaid. ``colorbar=False`` adds no colourbar. ``**kw`` go to
+        ``pcolormesh``. ``sl`` must be the unsorted output of
+        :meth:`pred_den_altlat` (layout checked; ValueError otherwise).
 
         Returns
         -------
@@ -745,8 +877,7 @@ class apx_den:
         """
         ax, fig = _pl.axes_fig(ax, fig)
         rows, d = _pl.select_time(sl, date)
-        lats = pd.unique(rows["lat"].to_numpy(float))
-        alts = pd.unique(rows["alt"].to_numpy(float))
+        lats, alts = _pl.slice_shape(rows, "plot_altlat")
         z = _pl.grid_values(rows, (len(lats), len(alts)), log, "plot_altlat").T
         im = ax.pcolormesh(lats, alts, z, **kw)
         if contours and log and np.isfinite(z).any() and min(z.shape) > 1:
@@ -761,7 +892,8 @@ class apx_den:
         lt = float(rows["lt"].iloc[0]) if "lt" in rows else float(_solar_lt(pd.DatetimeIndex([d]), lon)[0])
         ax.set_title(f"LT {lt:.1f} h, lon {lon:.1f}°: {_pl.date_txt(d)} "
                      f"({_pl.horizon_txt(rows)}){_pl.prelim_txt(rows)}")
-        fig.colorbar(im, ax=ax, label=_pl.cbar_label(log))
+        if colorbar:
+            fig.colorbar(im, ax=ax, label=_pl.cbar_label(log))
         return im
 
     def plot_dorbit(self, orb: pd.DataFrame, ax=None, fig=None, obs_col=None, **kw):
@@ -769,7 +901,8 @@ class apx_den:
 
         ``obs_col``: name of a column of ``orb`` with observed density
         (kg m^-3) drawn for comparison. Rows that used near-real-time
-        (prelim) drivers are shaded. ``**kw`` go to the model line (``plot``).
+        (prelim) drivers are shaded (each run from the midpoints with the
+        neighbouring samples). ``**kw`` go to the model line (``plot``).
 
         Returns
         -------
@@ -787,7 +920,8 @@ class apx_den:
         line, = ax.plot(t, orb["den"].to_numpy(float), **kw)
         if "prelim" in orb:
             for i, (a, b) in enumerate(_pl.runs(orb["prelim"].to_numpy(bool))):
-                ax.axvspan(t[a], t[b], color="orange", alpha=0.2, lw=0,
+                lo, hi = _pl.span_edges(t, a, b)
+                ax.axvspan(lo, hi, color="orange", alpha=0.2, lw=0,
                            label="prelim drivers" if i == 0 else None)
         ax.set_yscale("log")
         ax.set_ylabel(_pl.LIN_LABEL)
