@@ -86,7 +86,7 @@ if real:
     from skops.io import load as sio_load
     path = os.path.join(model_dir, mltdm.c_dat['fxnoAE_m'])
     print('loading', path)
-    rf = sio_load(path)
+    rf = sio_load(path, trusted=['sklearn.tree._tree.Tree'])
     X = fs.real_model_X()
     dens = rf.predict(X) * (10**-12)
     m = fs.make_standin(fx_den)

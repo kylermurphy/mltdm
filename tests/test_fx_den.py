@@ -245,7 +245,7 @@ def test_model_cache_is_not_none(mod, monkeypatch):
 def test_load_downloads_missing_model(mod, monkeypatch, fx_data_dir, capsys):
     got = {}
     monkeypatch.setattr(mod, "dl_file", lambda url, f: got.update(url=url, f=f) or open(f, 'wb').close())
-    monkeypatch.setattr(mod, "sio_load", lambda f: ('model', str(f)))
+    monkeypatch.setattr(mod, "sio_load", lambda f, trusted=None: ('model', str(f)))
     m = object.__new__(mod.fx_den)
     out = m.load('x.skops')
     assert out == ('model', str(fx_data_dir / 'x.skops'))

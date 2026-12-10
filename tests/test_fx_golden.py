@@ -155,7 +155,7 @@ def real_noAE():
     import mltdm
     from pathlib import Path
     from skops.io import load as sio_load
-    return sio_load(Path(mltdm.c_dat["data_dir"]) / mltdm.c_dat["fxnoAE_m"])
+    return sio_load(Path(mltdm.c_dat["data_dir"]) / mltdm.c_dat["fxnoAE_m"], trusted=["sklearn.tree._tree.Tree"])
 
 
 @pytest.fixture(scope="session")

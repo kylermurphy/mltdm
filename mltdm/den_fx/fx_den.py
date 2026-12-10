@@ -23,6 +23,11 @@ from cartopy.feature.nightshade import Nightshade
 # loading models
 from skops.io import load as sio_load
 
+# Types the den_fx model files hold beyond skops' default trusted types:
+# skops >= 0.12 no longer trusts sklearn's tree structure by default (0.11 did).
+# Only these are allowed, so another type in a file still raises.
+_TRUSTED = ['sklearn.tree._tree.Tree']
+
 
 from mltdm.subsol import subsol
 from mltdm.config import config
@@ -123,7 +128,7 @@ class fx_den():
             dl_file(url_path,file_path)
 
         print(f'Loading {mod}, this will take a few minutes.')
-        return sio_load(file_path)
+        return sio_load(file_path, trusted=_TRUSTED)
 
 
     def setup_grid(self):
