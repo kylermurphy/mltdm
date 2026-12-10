@@ -314,7 +314,7 @@ def geo_time_features(df: pd.DataFrame, time_col: str = "DateTime") -> pd.DataFr
     lon = df["lon"].to_numpy(dtype=float)
     ut_h = (t.dt.hour + t.dt.minute / 60 + t.dt.second / 3600).to_numpy()
     lst = (ut_h + lon / 15.0) % 24.0                 # local solar (mean) time, hours
-    doy = t.dt.dayofyear.to_numpy()
+    doy = t.dt.day_of_year.to_numpy()
     return pd.DataFrame({
         "lat": df["lat"].to_numpy(dtype="float32"),
         "slon": np.sin(np.radians(lon)), "clon": np.cos(np.radians(lon)),

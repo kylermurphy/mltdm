@@ -160,11 +160,13 @@ def frame_to_npz_dict(df, prefix):
     return out
 
 
-def assert_frame_matches_golden(df, golden, prefix, check_index=True, rtol=0.):
+def assert_frame_matches_golden(df, golden, prefix, check_index=True, rtol=1e-13):
     """Same columns (and order), shape and values as the snapshot; dtypes not compared.
 
-    ``rtol`` > 0 allows relative differences of float values (the real random
-    forest sums its trees in parallel, so its predictions vary in the last bit).
+    DateTime and the index must match exactly. Float values may differ by
+    ``rtol`` (see :func:`assert_close`): the default 1e-13 allows the few-ulp differences of
+    other numpy/pandas versions; the real random forest sums its trees in
+    parallel, so its tests pass a larger value. ``rtol=0`` requires exact values.
     """
     cols = [str(c) for c in golden[f'{prefix}__columns']]
     assert list(df.columns) == cols, (list(df.columns), cols)
@@ -179,10 +181,19 @@ def assert_frame_matches_golden(df, golden, prefix, check_index=True, rtol=0.):
             np.testing.assert_array_equal(got, exp, err_msg=c)
         else:
             got = df[c].to_numpy(dtype='float64')
-            if rtol:
-                np.testing.assert_allclose(got, exp, rtol=rtol, atol=0, err_msg=c)
-            else:
-                np.testing.assert_array_equal(got, exp, err_msg=c)
+            assert_close(got, exp, rtol=rtol, err_msg=c)
+
+
+def assert_close(got, exp, rtol=1e-13, err_msg=''):
+    """Equal to ``rtol`` of the largest |value| of ``exp`` (NaN where NaN);
+    scaled so values near zero, where sums cancel, are not over-tested.
+    ``rtol=0``: exactly equal."""
+    got, exp = np.asarray(got, dtype='float64'), np.asarray(exp, dtype='float64')
+    if not rtol:
+        np.testing.assert_array_equal(got, exp, err_msg=err_msg)
+        return
+    scale = np.nanmax(np.abs(exp)) if np.isfinite(exp).any() else 0.
+    np.testing.assert_allclose(got, exp, rtol=rtol, atol=rtol * scale, err_msg=err_msg)
 
 
 def golden_rows(golden, prefix, rows):

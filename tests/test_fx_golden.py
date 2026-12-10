@@ -142,7 +142,7 @@ def test_pred_den_orb_unsorted_and_us(fx, golden):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)
         exp[fs.ORB_CHANGED_ROWS] = ref.pred_den_orb(fs.orbit_positions())["400 km den"].to_numpy()[fs.ORB_CHANGED_ROWS]
-    np.testing.assert_array_equal(o["400 km den"].to_numpy(), exp[perm])
+    fs.assert_close(o["400 km den"].to_numpy(), exp[perm])
     assert "cos_SatMagLT" in sp.columns and "sin_SatMagLT" in sp.columns
 
 

@@ -53,7 +53,14 @@ def _write_feat(feat_dat, path=None):
     io.write_hdf_atomic(feat_dat, path or _feat_file(), key=FEAT_KEY, **_HDF_KW)
 
 
+def _ns(df):
+    """``df`` with its DateTime column as datetime64[ns] (pandas 3 parses
+    times at other resolutions, and merge_asof needs equal ones)."""
+    return df.assign(DateTime=pd.to_datetime(df['DateTime']).astype('datetime64[ns]'))
+
+
 def _merge_fism_omni(fism, omni):
+    fism, omni = _ns(fism), _ns(omni)
     omni = omni.set_index('DateTime')
     fism = fism.set_index('DateTime')
     feat = pd.merge_asof(left=fism, right=omni,
@@ -460,8 +467,8 @@ def load_prelim_feat(sdate: str=None, edate: str=None):
         fism_neuvac = fism_neuvac[~bad]
 
     # merge the arrays
-    feat_df = pd.merge_asof(omni_data.sort_values('DateTime'),
-                            fism_neuvac.sort_values('DateTime'),
+    feat_df = pd.merge_asof(_ns(omni_data).sort_values('DateTime'),
+                            _ns(fism_neuvac).sort_values('DateTime'),
                             on='DateTime', direction='backward',
                             tolerance=pd.Timedelta('36 hours'))
 
