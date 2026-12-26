@@ -1,0 +1,40 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.10 and 3.11 can't install mltdm: xgboost >= 3.4 needs Python 3.12
+        python-version: ["3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Install
+        # EUVpy comes from the fork (README): the PyPI version forces matplotlib's Qt5 backend,
+        # which fails without a display
+        run: |
+          python -m pip install --upgrade pip
+          pip install git+https://github.com/kylermurphy/EUVpy.git
+          pip install -e ".[test]"
+
+      - name: Test
+        # offline tests only; tests that need the network or the real model files are skipped
+        run: pytest -m "not slow"
